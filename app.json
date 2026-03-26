@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "HiAcademy",
+    "slug": "hiacademy-parent",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "android": {
+      "package": "com.hiacademy.parent",
+      "usesCleartextTraffic": true
+    },
+    "ios": { "bundleIdentifier": "com.hiacademy.parent" },
+    "extra": {
+      "apiUrl": "https://api.dbridgehub.com/api/academy"
+    }
+  }
+}
