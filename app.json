@@ -8,9 +8,14 @@
       "package": "com.hiacademy.parent",
       "usesCleartextTraffic": true
     },
-    "ios": { "bundleIdentifier": "com.hiacademy.parent" },
+    "ios": {
+      "bundleIdentifier": "com.hiacademy.parent"
+    },
     "extra": {
-      "apiUrl": "https://api.dbridgehub.com/api/academy"
+      "apiUrl": "https://api.dbridgehub.com/api/academy",
+      "eas": {
+        "projectId": "5d0b3384-5d0e-4976-baa0-056f5f4a98fc"
+      }
     }
   }
 }
