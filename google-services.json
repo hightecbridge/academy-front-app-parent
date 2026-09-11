@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "831034470618",
+    "project_id": "hiacademy-2fd38",
+    "storage_bucket": "hiacademy-2fd38.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:831034470618:android:b8165e2dd26b115bbd35e3",
+        "android_client_info": {
+          "package_name": "com.hiacademy.parent"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBu-Xh5LY05BJVbYBukvhJ6bUgVzr1yJpI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -4,9 +4,25 @@
     "slug": "hiacademy-parent",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#5B6CFF",
+          "defaultChannel": "default"
+        }
+      ]
+    ],
     "android": {
       "package": "com.hiacademy.parent",
-      "usesCleartextTraffic": true
+      "usesCleartextTraffic": true,
+      "googleServicesFile": "./google-services.json",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#5B6CFF"
+      }
     },
     "ios": {
       "bundleIdentifier": "com.hiacademy.parent"

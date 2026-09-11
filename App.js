@@ -2,15 +2,26 @@
 // 어드민(academy-admin) 데이터 구조 완전 반영
 // StyleSheet 없음 / 퍼센트 문자열 없음 / flex 비율 진행바
 import 'react-native-gesture-handler'
-import React, { useState, useCallback } from 'react'
+import React, { useState, useCallback, useEffect } from 'react'
 import {
   View, Text, ScrollView, TouchableOpacity,
-  Alert, Switch, TextInput,
+  Alert, Switch, TextInput, Image,
   Platform, StatusBar, useWindowDimensions,
 } from 'react-native'
 import Constants from 'expo-constants'
+import * as Notifications from 'expo-notifications'
+import * as Device from 'expo-device'
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+  }),
+})
 import { Ionicons } from '@expo/vector-icons'
-import { NavigationContainer, useFocusEffect } from '@react-navigation/native'
+import { NavigationContainer, useFocusEffect, createNavigationContainerRef } from '@react-navigation/native'
 import { createNativeStackNavigator } from '@react-navigation/native-stack'
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs'
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -23,13 +34,28 @@ const SAFE_TAB = ['top', 'left', 'right']
    색상 (어드민 index.css 변수 동일 값)
 ══════════════════════════════════════════════════════ */
 const C = {
-  acc:'#6C63FF', acc2:'#EDE9FF', acc3:'#D9D6FF',
-  ok:'#0BAB64',  ok2:'#E6F9F1',
-  warn:'#F7A600',warn2:'#FFF8E6',
-  err:'#F04438', err2:'#FFF0EF',
-  navy:'#1E1B4B',slate:'#3D3A5C',
-  s2:'#6B6990',  s3:'#9E9CB8',
-  bd:'#E5E4F0',  bg1:'#FFFFFF', bg2:'#F8F7FF', bg3:'#EFEDFF',
+  // Core palette: primary + neutral surfaces, with semantic accents for status only.
+  acc:'#5B6CFF', acc2:'#EEF0FF', acc3:'#DDE1FF',
+  ok:'#0EA56B',  ok2:'#EAF9F2',
+  warn:'#D18A00',warn2:'#FFF6E3',
+  err:'#E14942', err2:'#FFF1F0',
+  navy:'#111827',slate:'#334155',
+  s2:'#64748B',  s3:'#94A3B8',
+  bd:'#E2E8F0',  bg1:'#FFFFFF', bg2:'#F8FAFC', bg3:'#F1F5F9',
+}
+
+const UI = {
+  radius: { sm:10, md:14, lg:18, xl:22, pill:99 },
+  font: { xs:11, sm:12, md:14, lg:16, xl:20 },
+  shadow: {
+    card: {
+      shadowColor:'#0F172A',
+      shadowOffset:{width:0,height:8},
+      shadowOpacity:0.08,
+      shadowRadius:16,
+      elevation:3,
+    },
+  },
 }
 
 /** iPhone 12/13 폭(390) 기준 — 작은 폰은 패딩·폰트 살짝 줄이고, 가로 스크롤 카드 폭은 화면 비율로 */
@@ -54,13 +80,16 @@ const clsCfg = (cls) =>
  :cls==='B반' ? {bg:'#D1FAE5',tc:'#065F46'}
               : {bg:'#EDE9FE',tc:'#5B21B6'}
 
-const payBadge = (fees) => {
-  const all  = fees.tuition.paid && fees.book.paid
-  const none = !fees.tuition.paid && !fees.book.paid
-  return all  ? {label:'완납',   color:C.ok,   bg:C.ok2}
-       : none ? {label:'미납',   color:C.err,  bg:C.err2}
-              : {label:'일부납', color:C.warn, bg:C.warn2}
+/** 어드민 학원정보의 logoBase64 → Image uri */
+function academyLogoUri(academy) {
+  const raw = academy?.logoBase64 || academy?.logo || ''
+  if (!raw || typeof raw !== 'string') return null
+  const v = raw.trim()
+  if (!v) return null
+  if (v.startsWith('data:') || v.startsWith('http://') || v.startsWith('https://')) return v
+  return `data:image/png;base64,${v}`
 }
+
 const DAY = ['일','월','화','수','목','금','토']
 
 /* ══════════════════════════════════════════════════════
@@ -165,9 +194,11 @@ const CONSULTATIONS = [
 // Metro(번들러)와 같은 호스트를 쓰면 Expo Go 실기기에서도 PC의 API(8080)로 연결 가능.
 // Android 에뮬레이터: 10.0.2.2 = 호스트 PC
 // iOS 시뮬레이터: 127.0.0.1
-// 고정 주소가 필요하면 app.json → expo.extra.apiUrl 에 전체 베이스 입력 (반드시 /api/academy 로 끝나야 함 — 백엔드 ServicePaths.ACADEMY)
+// 운영 빌드(EAS)만 app.json extra.apiUrl 을 쓴다. 로컬 Expo가 운영 URL을 치면
+// 관리자(로컬 8080)에 넣은 시험이 학부모 앱에 안 보인다.
 const ACADEMY_API_BASE_PATH = '/api/academy'
 const API_FETCH_TIMEOUT_MS = 45000
+const EXPO_PROJECT_ID_FALLBACK = '5d0b3384-5d0e-4976-baa0-056f5f4a98fc'
 
 function _parseHostFromDebuggerUri(v) {
   if (!v || typeof v !== 'string') return null
@@ -176,17 +207,38 @@ function _parseHostFromDebuggerUri(v) {
   return host || null
 }
 
-function resolveApiBaseUrl() {
-  const fromExtra = Constants.expoConfig?.extra?.apiUrl
-  if (typeof fromExtra === 'string' && fromExtra.trim().startsWith('http')) {
-    return fromExtra.trim().replace(/\/$/, '')
+function _isLocalApiUrl(url) {
+  if (!url || typeof url !== 'string') return false
+  try {
+    const host = new URL(url).hostname
+    return host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2'
+      || host.startsWith('192.168.') || host.startsWith('10.')
+  } catch {
+    return false
   }
+}
+
+function resolveApiBaseUrl() {
+  const fromExtra = typeof Constants.expoConfig?.extra?.apiUrl === 'string'
+    ? Constants.expoConfig.extra.apiUrl.trim()
+    : ''
+  const extraUrl = fromExtra.startsWith('http') ? fromExtra.replace(/\/$/, '') : ''
+
+  if (!__DEV__) {
+    if (extraUrl) return extraUrl
+  } else if (extraUrl && _isLocalApiUrl(extraUrl)) {
+    return extraUrl
+  }
+
   const dbg =
     Constants.expoConfig?.hostUri
     || Constants.expoGoConfig?.debuggerHost
     || Constants.manifest2?.extra?.expoGo?.debuggerHost
     || Constants.manifest?.debuggerHost
-  const host = _parseHostFromDebuggerUri(dbg)
+  let host = _parseHostFromDebuggerUri(dbg)
+  if (host === 'localhost' || host === '127.0.0.1') {
+    host = Platform.OS === 'android' ? '10.0.2.2' : '127.0.0.1'
+  }
   if (host) return `http://${host}:8080${ACADEMY_API_BASE_PATH}`
   if (Platform.OS === 'android') return `http://10.0.2.2:8080${ACADEMY_API_BASE_PATH}`
   return `http://127.0.0.1:8080${ACADEMY_API_BASE_PATH}`
@@ -195,6 +247,50 @@ function resolveApiBaseUrl() {
 const BASE_URL = resolveApiBaseUrl()
 if (__DEV__) {
   console.log('[ParentApp] API BASE_URL =', BASE_URL)
+}
+
+async function ensureAndroidPushChannel() {
+  if (Platform.OS !== 'android') return
+  await Notifications.setNotificationChannelAsync('default', {
+    name: '기본',
+    importance: Notifications.AndroidImportance.HIGH,
+  })
+}
+
+/** 실기기 + 권한 + EAS projectId 가 있을 때만 Expo Push 토큰 반환 */
+async function getExpoPushTokenSafe() {
+  if (!Device.isDevice) {
+    if (__DEV__) console.log('[ParentApp] Push: 실기기가 아니면 Expo Push 토큰을 쓰지 않습니다.')
+    return null
+  }
+  await ensureAndroidPushChannel()
+  const { status: existing } = await Notifications.getPermissionsAsync()
+  let final = existing
+  if (existing !== 'granted') {
+    const { status } = await Notifications.requestPermissionsAsync()
+    final = status
+  }
+  if (final !== 'granted') return null
+  const projectId =
+    Constants.expoConfig?.extra?.eas?.projectId
+    ?? Constants.easConfig?.projectId
+    ?? Constants.manifest2?.extra?.eas?.projectId
+    ?? Constants.manifest?.extra?.eas?.projectId
+    ?? EXPO_PROJECT_ID_FALLBACK
+  try {
+    const res = await Notifications.getExpoPushTokenAsync({ projectId })
+    return res.data ?? null
+  } catch (e) {
+    // Some builds may fail when projectId resolution is odd; retry once with SDK default path.
+    console.warn('[ParentApp] Push token with projectId failed, retry without projectId:', e?.message || e)
+    try {
+      const res2 = await Notifications.getExpoPushTokenAsync()
+      return res2.data ?? null
+    } catch (e2) {
+      console.warn('[ParentApp] Push token retry failed:', e2?.message || e2)
+      return null
+    }
+  }
 }
 
 let _token = null
@@ -252,29 +348,56 @@ const useStore = create((set, get) => ({
   homeData: null,
   attendData: {},   // {studentId: [...records]}
   hwData: {},       // {studentId: [...records]}
+  gradeData: {},    // {studentId: history}
+  gradeError: null,
   consultData: [],
+  loginAcademyChoices: [],
   isLoading: false,
   error: null,
-  notifPush: true, notifAttend: true, notifPay: true, notifHw: true,
+  notifPush: true, notifAttend: true, notifHw: true,
+
+  clearLoginAcademyChoices: () => set({ loginAcademyChoices: [], error: null }),
 
   // ── 로그인 ──
-  login: async (phone, password) => {
+  login: async (phone, password, academyId) => {
     set({ isLoading: true, error: null })
     try {
-      const data = await api('POST', '/parent/auth/login', { phone, password })
+      const body = { phone, password }
+      if (academyId != null) body.academyId = academyId
+      const data = await api('POST', '/parent/auth/login', body)
 
       // data가 null이면 명확한 에러 처리
       if (!data) throw new Error('서버 응답이 올바르지 않습니다.')
+
+      if (data.needsAcademySelection) {
+        set({
+          isLoading: false,
+          error: null,
+          loginAcademyChoices: data.academies || [],
+        })
+        return 'select'
+      }
+
       if (!data.token) throw new Error('인증 토큰을 받지 못했습니다.')
 
       _token = data.token
       set({
         user: { id: data.id, name: data.name, phone },
         academy: data.academy,
+        loginAcademyChoices: [],
         isLoading: false,
       })
       // 로그인 후 홈 데이터 로드
       get().fetchHome()
+      get().registerExpoPushToken().catch(() => {})
+      if (_pendingNoticeNavigation && navigationRef.isReady()) {
+        const pending = _pendingNoticeNavigation
+        _pendingNoticeNavigation = null
+        navigationRef.navigate('Main', {
+          screen: pending.screen || 'Notice',
+          params: pending.params,
+        })
+      }
       return true
     } catch (err) {
       set({ isLoading: false, error: err.message })
@@ -301,6 +424,7 @@ const useStore = create((set, get) => ({
 
       // 가입 후 홈 데이터 로드
       get().fetchHome()
+      get().registerExpoPushToken().catch(() => {})
       return true
     } catch (err) {
       set({ isLoading: false, error: err.message })
@@ -308,13 +432,47 @@ const useStore = create((set, get) => ({
     }
   },
 
-  logout: () => {
-    _token = null
-    set({ user: null, students: [], academy: null, homeData: null,
-          attendData: {}, hwData: {}, consultData: [] })
+  registerExpoPushToken: async () => {
+    if (!get().notifPush) return
+    try {
+      const expoPushToken = await getExpoPushTokenSafe()
+      if (!expoPushToken) {
+        console.warn('[ParentApp] registerExpoPushToken: token is empty')
+        return
+      }
+      if (__DEV__) console.log('[ParentApp] registerExpoPushToken token=', expoPushToken)
+      await api('POST', '/parent/push-token', { expoPushToken })
+      console.log('[ParentApp] registerExpoPushToken: success')
+    } catch (e) {
+      console.warn('[ParentApp] registerExpoPushToken failed:', e?.message || e)
+    }
   },
 
-  toggleNotif: (key) => set((s) => ({ [key]: !s[key] })),
+  unregisterExpoPushToken: async () => {
+    try {
+      await api('DELETE', '/parent/push-token')
+    } catch (e) {
+      if (__DEV__) console.warn('[ParentApp] unregisterExpoPushToken', e?.message || e)
+    }
+  },
+
+  logout: async () => {
+    try {
+      await get().unregisterExpoPushToken()
+    } catch (_) {}
+    _token = null
+    set({ user: null, students: [], academy: null, homeData: null,
+          attendData: {}, hwData: {}, gradeData: {}, gradeError: null, consultData: [], loginAcademyChoices: [] })
+  },
+
+  toggleNotif: async (key) => {
+    const next = !get()[key]
+    set({ [key]: next })
+    if (key === 'notifPush') {
+      if (next) await get().registerExpoPushToken()
+      else await get().unregisterExpoPushToken()
+    }
+  },
 
   // ── 홈 데이터 로드 ──
   fetchHome: async () => {
@@ -328,11 +486,16 @@ const useStore = create((set, get) => ({
           book:    s.fees?.find(f => f.label === '교재비') || { label: '교재비', amount: 0, paid: false },
         },
         hwPendingCount: s.hwPendingCount || 0,
+        recentGrades: s.recentGrades || [],
       }))
       set({
         students,
         academy: data.academy,
-        homeData: { notices: data.recentNotices || [], events: data.upcomingEvents || [] },
+        homeData: {
+          notices: data.recentNotices || [],
+          classNotices: data.recentClassNotices || [],
+          events: data.upcomingEvents || [],
+        },
       })
     } catch (err) {
       console.log('fetchHome error:', err.message)
@@ -355,6 +518,19 @@ const useStore = create((set, get) => ({
     } catch {}
   },
 
+  fetchGrades: async (studentId) => {
+    try {
+      const data = await api('GET', `/parent/students/${studentId}/grades`)
+      set(s => ({
+        gradeData: { ...s.gradeData, [studentId]: data || null },
+        gradeError: null,
+      }))
+    } catch (err) {
+      console.log('fetchGrades error:', err.message)
+      set({ gradeError: err.message || '성적을 불러오지 못했습니다.' })
+    }
+  },
+
   // ── 상담 로드/신청 ──
   fetchConsult: async () => {
     try {
@@ -372,12 +548,52 @@ const useStore = create((set, get) => ({
   },
 }))
 
+function parentMenuVisible(academy, key) {
+  const flag = academy?.menuSettings?.[key]
+  if (!flag) return true
+  return flag.enabled !== false && flag.parentVisible !== false
+}
+
+function parentExamTabVisible(academy) {
+  return parentMenuVisible(academy, 'examsRegular') || parentMenuVisible(academy, 'examsDaily')
+}
+
+function isRegularExamKind(kind) {
+  return kind === 'ALL'
+}
+
+function parentExamItemVisible(academy, kind) {
+  return isRegularExamKind(kind)
+    ? parentMenuVisible(academy, 'examsRegular')
+    : parentMenuVisible(academy, 'examsDaily')
+}
+
+function summarizeGradeItems(items) {
+  const oldestFirst = [...(items || [])].reverse()
+  let prev = null
+  const stamped = oldestFirst.map(it => {
+    const score = it.score
+    const delta = (score != null && prev != null)
+      ? Math.round((score - prev) * 10) / 10
+      : null
+    if (score != null) prev = score
+    return { ...it, delta }
+  })
+  const newestFirst = stamped.slice().reverse()
+  const taken = newestFirst.map(it => it.score).filter(s => s != null)
+  const average = taken.length
+    ? Math.round(taken.reduce((a, b) => a + b, 0) / taken.length * 10) / 10
+    : null
+  const latestDelta = newestFirst.find(it => it.delta != null)?.delta ?? null
+  return { items: newestFirst, average, examCount: taken.length, latestDelta }
+}
+
 /* ══════════════════════════════════════════════════════
    공통 컴포넌트
 ══════════════════════════════════════════════════════ */
 function Bdg({label, color, bg, size=11}) {
   return (
-    <View style={{backgroundColor:bg, paddingHorizontal:9, paddingVertical:3, borderRadius:99}}>
+    <View style={{backgroundColor:bg, paddingHorizontal:10, paddingVertical:4, borderRadius:UI.radius.pill}}>
       <Text style={{color, fontSize:size, fontWeight:'700'}}>{label}</Text>
     </View>
   )
@@ -396,9 +612,7 @@ function ProgBar({pct, color, trackColor}) {
 
 function Card({children, style}) {
   return (
-    <View style={[{backgroundColor:C.bg1, borderRadius:14,
-      shadowColor:'#000', shadowOffset:{width:0,height:1}, shadowOpacity:0.08, shadowRadius:3, elevation:2,
-    }, style]}>
+    <View style={[{backgroundColor:C.bg1, borderRadius:UI.radius.md, ...UI.shadow.card}, style]}>
       {children}
     </View>
   )
@@ -409,8 +623,59 @@ function Divider() {
 }
 
 function SectionTitle({children, style}) {
-  return <Text style={[{fontSize:14, fontWeight:'700', color:C.navy, marginBottom:10}, style]}>{children}</Text>
+  return <Text style={[{fontSize:UI.font.md, fontWeight:'700', color:C.navy, marginBottom:10}, style]}>{children}</Text>
 }
+
+function authCardStyle(padLg) {
+  return {
+    backgroundColor:'#fff',
+    borderRadius:UI.radius.xl,
+    padding:padLg,
+    ...UI.shadow.card,
+  }
+}
+
+function inputStyle(extra = {}) {
+  return {
+    height:50,
+    borderWidth:1,
+    borderColor:C.bd,
+    borderRadius:UI.radius.sm,
+    paddingHorizontal:14,
+    fontSize:UI.font.md,
+    color:C.navy,
+    backgroundColor:C.bg2,
+    ...extra,
+  }
+}
+
+function primaryButtonStyle(disabled, extra = {}) {
+  return {
+    height:52,
+    borderRadius:UI.radius.sm,
+    backgroundColor:C.acc,
+    alignItems:'center',
+    justifyContent:'center',
+    opacity: disabled ? 0.7 : 1,
+    ...extra,
+  }
+}
+
+function secondaryButtonStyle(disabled, extra = {}) {
+  return {
+    height:48,
+    borderRadius:UI.radius.sm,
+    borderWidth:1,
+    borderColor:C.bd,
+    alignItems:'center',
+    justifyContent:'center',
+    opacity: disabled ? 0.7 : 1,
+    ...extra,
+  }
+}
+
+const navigationRef = createNavigationContainerRef()
+let _pendingNoticeNavigation = null
 
 /* ══════════════════════════════════════════════════════
    데이터 헬퍼
@@ -444,14 +709,32 @@ function LoginScreen({navigation}) {
   const login = useStore(s => s.login)
   const isLoading = useStore(s => s.isLoading)
   const error = useStore(s => s.error)
+  const loginAcademyChoices = useStore(s => s.loginAcademyChoices)
+  const clearLoginAcademyChoices = useStore(s => s.clearLoginAcademyChoices)
   const [phone, setPhone]   = React.useState('')
   const [pw,    setPw]      = React.useState('')
+  const selectingAcademy = loginAcademyChoices.length > 0
+
+  const handlePhoneChange = (value) => {
+    setPhone(value)
+    if (selectingAcademy) clearLoginAcademyChoices()
+  }
+
+  const handlePwChange = (value) => {
+    setPw(value)
+    if (selectingAcademy) clearLoginAcademyChoices()
+  }
 
   const handleLogin = async () => {
     if (!phone || !pw) return
     // 비밀번호 원문은 로그에 남기지 않고 길이만 남겨 입력 전달 여부를 추적
     console.log('[ParentApp] login submit pwLen=', pw.length)
     await login(phone, pw)
+  }
+
+  const handleSelectAcademy = async (academyId) => {
+    if (!phone || !pw || academyId == null) return
+    await login(phone, pw, academyId)
   }
 
   return (
@@ -467,10 +750,12 @@ function LoginScreen({navigation}) {
           <Text style={{fontSize:13, color:'rgba(255,255,255,0.45)', marginTop:6}}>학부모 앱</Text>
         </View>
 
-        <View style={{backgroundColor:'#fff', borderRadius:20, padding:r.padLg}}>
+        <View style={authCardStyle(r.padLg)}>
           <Text style={{fontSize:r.isNarrow ? 20 : 22, fontWeight:'800', color:C.navy, marginBottom:6}}>로그인</Text>
           <Text style={{fontSize:13, color:C.s2, marginBottom:24, lineHeight:20}}>
-            등록된 전화번호와 비밀번호로 로그인하세요.
+            {selectingAcademy
+              ? '이 번호가 여러 학원에 등록되어 있습니다. 이용할 학원을 선택하세요. 같은 학원의 자녀는 한 번에 보입니다.'
+              : '등록된 전화번호와 비밀번호로 로그인하세요.'}
           </Text>
 
           {/* 오류 메시지 */}
@@ -482,36 +767,69 @@ function LoginScreen({navigation}) {
 
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>전화번호</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:14}}
+            style={inputStyle({marginBottom:14})}
             placeholder="010-0000-0000" placeholderTextColor={C.s3}
-            keyboardType="phone-pad" value={phone} onChangeText={setPhone}
+            keyboardType="phone-pad" value={phone} onChangeText={handlePhoneChange}
+            editable={!isLoading}
           />
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>비밀번호</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:20}}
+            style={inputStyle({marginBottom: selectingAcademy ? 16 : 20})}
             placeholder="비밀번호 입력" placeholderTextColor={C.s3}
-            secureTextEntry value={pw} onChangeText={setPw}
+            secureTextEntry value={pw} onChangeText={handlePwChange}
+            editable={!isLoading}
           />
 
+          {selectingAcademy ? (
+            <View style={{marginBottom:12}}>
+              {loginAcademyChoices.map((academy) => (
+                <TouchableOpacity
+                  key={String(academy.id)}
+                  onPress={() => handleSelectAcademy(academy.id)}
+                  disabled={isLoading}
+                  activeOpacity={0.85}
+                  style={{
+                    borderWidth:1,
+                    borderColor:C.bd,
+                    backgroundColor:C.bg2,
+                    borderRadius:UI.radius.sm,
+                    paddingVertical:14,
+                    paddingHorizontal:14,
+                    marginBottom:8,
+                    opacity: isLoading ? 0.7 : 1,
+                  }}
+                >
+                  <Text style={{fontSize:15, fontWeight:'700', color:C.navy}}>{academy.name}</Text>
+                  <Text style={{fontSize:12, color:C.s2, marginTop:4}}>
+                    자녀 {academy.studentCount}명
+                    {academy.address ? ` · ${academy.address}` : ''}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+              <TouchableOpacity
+                onPress={clearLoginAcademyChoices}
+                disabled={isLoading}
+                activeOpacity={0.85}
+                style={{alignItems:'center', paddingVertical:8}}
+              >
+                <Text style={{fontSize:13, fontWeight:'600', color:C.s2}}>다른 번호로 로그인</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
           <TouchableOpacity onPress={handleLogin} disabled={isLoading} activeOpacity={0.85}
-            style={{height:52, borderRadius:12, backgroundColor:C.acc,
-              alignItems:'center', justifyContent:'center', marginBottom:12,
-              opacity: isLoading ? 0.7 : 1}}>
+            style={primaryButtonStyle(isLoading, {marginBottom:12})}>
             {isLoading
               ? <Text style={{fontSize:14, color:'#fff'}}>로그인 중...</Text>
               : <Text style={{fontSize:16, fontWeight:'700', color:'#fff'}}>로그인</Text>
             }
           </TouchableOpacity>
+          )}
 
           <TouchableOpacity
             onPress={() => navigation.navigate('Signup')}
             disabled={isLoading}
             activeOpacity={0.85}
-            style={{height:48, borderRadius:12, borderWidth:1.5, borderColor:C.bd,
-              alignItems:'center', justifyContent:'center', marginBottom:20,
-              opacity: isLoading ? 0.7 : 1}}
+            style={secondaryButtonStyle(isLoading, {marginBottom:20})}
           >
             <Text style={{fontSize:15, fontWeight:'800', color:C.navy}}>회원가입</Text>
           </TouchableOpacity>
@@ -552,7 +870,7 @@ function SignupScreen({navigation}) {
           <Text style={{fontSize:13, color:'rgba(255,255,255,0.45)', marginTop:6}}>학부모 회원가입</Text>
         </View>
 
-        <View style={{backgroundColor:'#fff', borderRadius:20, padding:r.padLg}}>
+        <View style={authCardStyle(r.padLg)}>
           <Text style={{fontSize:r.isNarrow ? 20 : 22, fontWeight:'800', color:C.navy, marginBottom:6}}>회원가입</Text>
           <Text style={{fontSize:13, color:C.s2, marginBottom:18, lineHeight:20}}>
             학원 원장님께 제공받은 학원 ID와 연락처로 가입하세요.
@@ -566,8 +884,7 @@ function SignupScreen({navigation}) {
 
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>학원 ID</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:14}}
+            style={inputStyle({marginBottom:14})}
             placeholder="예: 1"
             keyboardType="number-pad"
             value={academyId}
@@ -576,8 +893,7 @@ function SignupScreen({navigation}) {
 
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>이름</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:14}}
+            style={inputStyle({marginBottom:14})}
             placeholder="이름 입력"
             value={name}
             onChangeText={setName}
@@ -585,8 +901,7 @@ function SignupScreen({navigation}) {
 
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>전화번호</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:14}}
+            style={inputStyle({marginBottom:14})}
             placeholder="010-0000-0000"
             keyboardType="phone-pad"
             value={phone}
@@ -595,8 +910,7 @@ function SignupScreen({navigation}) {
 
           <Text style={{fontSize:12, fontWeight:'600', color:C.s2, marginBottom:6}}>비밀번호</Text>
           <TextInput
-            style={{height:48, borderWidth:1.5, borderColor:C.bd, borderRadius:10,
-              paddingHorizontal:14, fontSize:14, color:C.navy, backgroundColor:C.bg2, marginBottom:20}}
+            style={inputStyle({marginBottom:20})}
             placeholder="비밀번호 입력"
             secureTextEntry
             value={pw}
@@ -604,9 +918,7 @@ function SignupScreen({navigation}) {
           />
 
           <TouchableOpacity onPress={handleSignup} disabled={isLoading} activeOpacity={0.85}
-            style={{height:52, borderRadius:12, backgroundColor:C.acc,
-              alignItems:'center', justifyContent:'center', marginBottom:12,
-              opacity: isLoading ? 0.7 : 1}}
+            style={primaryButtonStyle(isLoading, {marginBottom:12})}
           >
             {isLoading
               ? <Text style={{fontSize:14, color:'#fff'}}>가입 중...</Text>
@@ -618,8 +930,7 @@ function SignupScreen({navigation}) {
             onPress={() => navigation.navigate('Login')}
             disabled={isLoading}
             activeOpacity={0.85}
-            style={{height:44, borderRadius:12, borderWidth:1.5, borderColor:C.bd,
-              alignItems:'center', justifyContent:'center'}}
+            style={secondaryButtonStyle(isLoading, {height:44})}
           >
             <Text style={{fontSize:14, fontWeight:'800', color:C.navy}}>로그인으로 돌아가기</Text>
           </TouchableOpacity>
@@ -640,7 +951,25 @@ function HomeScreen({navigation}) {
   )
 
   const notices = homeData?.notices || []
+  const classNotices = homeData?.classNotices || []
   const events  = homeData?.events  || []
+  const logoUri = academyLogoUri(academy)
+  const showRegularGrades = parentMenuVisible(academy, 'examsRegular')
+  const showDailyGrades = parentMenuVisible(academy, 'examsDaily')
+  const toHomeGradeCard = (st, g) => ({ ...g, studentId: st.sid, studentName: st.name })
+  const recentByKind = (kind) => students.flatMap(st =>
+    (st.recentGrades || [])
+      .filter(g => parentExamItemVisible(academy, g.kind))
+      .filter(g => kind == null || (isRegularExamKind(g.kind) ? kind === 'ALL' : kind === 'CLASS'))
+      .slice(0, 2)
+      .map(g => toHomeGradeCard(st, g))
+  ).slice(0, 4)
+  const homeGradeSections = showRegularGrades && showDailyGrades
+    ? [
+        { key: 'regular', title: '최근 정기고사/모의고사', cards: recentByKind('ALL'), empty: '등록된 정기고사/모의고사 성적이 없습니다.' },
+        { key: 'daily', title: '최근 일일테스트', cards: recentByKind('CLASS'), empty: '등록된 일일테스트 성적이 없습니다.' },
+      ]
+    : [{ key: 'all', title: '최근 시험 결과', cards: recentByKind(null), empty: '등록된 성적이 없습니다.' }]
 
   return (
     <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
@@ -649,12 +978,20 @@ function HomeScreen({navigation}) {
 
         {/* 헤더 */}
         <View style={{backgroundColor:C.navy, paddingHorizontal:r.padHeader, paddingTop:14,
-          paddingBottom:22, borderBottomLeftRadius:22, borderBottomRightRadius:22}}>
+          paddingBottom:22, borderBottomLeftRadius:UI.radius.xl, borderBottomRightRadius:UI.radius.xl}}>
           <View style={{flexDirection:'row', alignItems:'center', gap:10, marginBottom:16}}>
-            <View style={{width:40, height:40, borderRadius:10, backgroundColor:C.acc,
-              alignItems:'center', justifyContent:'center'}}>
-              <Text style={{fontSize:18, fontWeight:'900', color:'#fff'}}>H</Text>
-            </View>
+            {logoUri ? (
+              <Image
+                source={{uri: logoUri}}
+                style={{width:40, height:40, borderRadius:10, backgroundColor:'#fff'}}
+                resizeMode="cover"
+              />
+            ) : (
+              <View style={{width:40, height:40, borderRadius:10, backgroundColor:C.acc,
+                alignItems:'center', justifyContent:'center'}}>
+                <Text style={{fontSize:18, fontWeight:'900', color:'#fff'}}>H</Text>
+              </View>
+            )}
             <View style={{flex:1}}>
               <Text style={{fontSize:14, fontWeight:'800', color:'#fff'}}>
                 {academy?.name || 'Hi Academy'}
@@ -663,12 +1000,14 @@ function HomeScreen({navigation}) {
                 안녕하세요, {user?.name}님 👋
               </Text>
             </View>
+            {parentMenuVisible(academy, 'notice') && (
             <TouchableOpacity onPress={() => navigation.navigate('Notice')}
               style={{width:36, height:36, borderRadius:18, backgroundColor:'rgba(255,255,255,0.12)',
                 alignItems:'center', justifyContent:'center'}}
               accessibilityLabel="공지사항">
               <Ionicons name="notifications-outline" size={21} color="rgba(255,255,255,0.92)" />
             </TouchableOpacity>
+            )}
           </View>
 
           {/* 자녀 카드 */}
@@ -680,14 +1019,18 @@ function HomeScreen({navigation}) {
             )}
             {students.map(st => {
               const c = clsCfg(st.cls)
-              const ps = payBadge(st.fees)
               const pending = st.hwPendingCount || 0
               return (
                 <TouchableOpacity key={st.sid} activeOpacity={0.85}
-                  onPress={() => navigation.navigate('Payment')}
+                  onPress={() => {
+                    if (pending > 0 && parentMenuVisible(academy, 'homework')) navigation.navigate('Homework')
+                    else if (parentMenuVisible(academy, 'attend')) navigation.navigate('Attend')
+                    else if (parentMenuVisible(academy, 'homework')) navigation.navigate('Homework')
+                    else if (parentExamTabVisible(academy)) navigation.navigate('Grades')
+                  }}
                   style={{flexDirection:'row', alignItems:'center', gap:10,
                     backgroundColor:'rgba(255,255,255,0.1)', borderWidth:1,
-                    borderColor:'rgba(255,255,255,0.15)', borderRadius:14,
+                    borderColor:'rgba(255,255,255,0.15)', borderRadius:UI.radius.md,
                     padding:12, marginRight:10, width:r.childCardWidth}}>
                   <View style={{width:42, height:42, borderRadius:21,
                     backgroundColor:c.bg, alignItems:'center', justifyContent:'center'}}>
@@ -702,8 +1045,7 @@ function HomeScreen({navigation}) {
                       {st.grade}
                     </Text>
                     <View style={{flexDirection:'row', gap:5}}>
-                      <Bdg label={ps.label} color={ps.color} bg={ps.bg}/>
-                      {pending>0 && <Bdg label={`숙제 ${pending}개`} color={C.err} bg={C.err2}/>}
+                      {pending>0 && parentMenuVisible(academy, 'homework') && <Bdg label={`숙제 ${pending}개`} color={C.err} bg={C.err2}/>}
                     </View>
                   </View>
                 </TouchableOpacity>
@@ -715,14 +1057,16 @@ function HomeScreen({navigation}) {
         {/* 빠른 메뉴 */}
         <View style={{flexDirection:'row', flexWrap:'wrap', gap:10, padding:r.pad}}>
           {[
-            {label:'공지사항', ion:'megaphone-outline', screen:'Notice',  bg:C.acc2,    tc:C.acc},
-            {label:'수납현황', icon:'💳', screen:'Payment', bg:'#FEF3C7', tc:'#92400E'},
-            {label:'출석·숙제',icon:'✅', screen:'Attend',  bg:C.ok2,    tc:C.ok},
+            {label:'공지사항', ion:'megaphone-outline', screen:'Notice',  bg:C.acc2,    tc:C.acc, menuKey:'notice'},
+            {label:'클래스 알림장', ion:'journal-outline', screen:'ClassNotice', bg:'#EEF4FF', tc:'#1849A9', menuKey:'classNotice'},
+            {label:'출석', ion:'checkmark-done-outline', screen:'Attend', bg:C.ok2, tc:C.ok, menuKey:'attend'},
+            {label:'숙제', ion:'create-outline', screen:'Homework', bg:'#F3EEFF', tc:'#7C3AED', menuKey:'homework'},
+            {label:'성적', ion:'stats-chart-outline', screen:'Grades', bg:'#FFF6E3', tc:C.warn, visible: parentExamTabVisible(academy)},
             {label:'마이페이지',icon:'👤',screen:'MyPage',  bg:C.err2,   tc:C.err},
-          ].map(item => (
+          ].filter(item => item.visible !== false && (!item.menuKey || parentMenuVisible(academy, item.menuKey))).map(item => (
             <TouchableOpacity key={item.label} activeOpacity={0.8}
               onPress={() => navigation.navigate(item.screen)}
-              style={{backgroundColor:item.bg, borderRadius:14, padding:r.isCompact ? 12 : 16,
+              style={{backgroundColor:item.bg, borderRadius:UI.radius.md, padding:r.isCompact ? 12 : 16,
                 alignItems:'center', gap:7, flex:1, minWidth:r.isNarrow ? '46%' : '45%'}}>
               {item.ion
                 ? <Ionicons name={item.ion} size={r.isCompact ? 26 : 30} color={item.tc} />
@@ -732,7 +1076,7 @@ function HomeScreen({navigation}) {
           ))}
         </View>
 
-        {/* 다가오는 일정 — API */}
+        {parentMenuVisible(academy, 'calendar') && (
         <View style={{paddingHorizontal:r.pad, paddingBottom:10}}>
           <SectionTitle>다가오는 일정</SectionTitle>
           {events.length === 0 && (
@@ -764,8 +1108,9 @@ function HomeScreen({navigation}) {
             )
           })}
         </View>
+        )}
 
-        {/* 최근 공지 — API */}
+        {parentMenuVisible(academy, 'notice') && (
         <View style={{paddingHorizontal:r.pad, paddingBottom:28}}>
           <View style={{flexDirection:'row', alignItems:'center',
             justifyContent:'space-between', marginBottom:10}}>
@@ -792,6 +1137,86 @@ function HomeScreen({navigation}) {
             </TouchableOpacity>
           ))}
         </View>
+        )}
+
+        {parentMenuVisible(academy, 'classNotice') && (
+        <View style={{paddingHorizontal:r.pad, paddingBottom:28}}>
+          <View style={{flexDirection:'row', alignItems:'center',
+            justifyContent:'space-between', marginBottom:10}}>
+            <SectionTitle style={{marginBottom:0}}>최근 클래스 알림장</SectionTitle>
+            <TouchableOpacity onPress={() => navigation.navigate('ClassNotice')}>
+              <Text style={{fontSize:12, color:C.acc, fontWeight:'600'}}>전체보기</Text>
+            </TouchableOpacity>
+          </View>
+          {classNotices.length === 0 && (
+            <Text style={{fontSize:13, color:C.s3}}>등록된 알림장이 없습니다.</Text>
+          )}
+          {classNotices.slice(0,3).map(n => (
+            <TouchableOpacity key={n.id} activeOpacity={0.8}
+              onPress={() => navigation.navigate('ClassNotice')}>
+              <Card style={{flexDirection:'row', alignItems:'center', gap:8,
+                padding:13, marginBottom:8}}>
+                <View style={{flex:1}}>
+                  <Text style={{fontSize:13, fontWeight:'600', color:C.navy, marginBottom:3}}
+                    numberOfLines={1}>{n.title}</Text>
+                  <Text style={{fontSize:10, color:C.s3}}>{n.date}</Text>
+                </View>
+                {(n.targets||[]).map(t => <Bdg key={t} label={t} color={'#1849A9'} bg={'#EEF4FF'}/>)}
+              </Card>
+            </TouchableOpacity>
+          ))}
+        </View>
+        )}
+
+        {parentExamTabVisible(academy) && homeGradeSections.map(section => (
+        <View key={section.key} style={{paddingHorizontal:r.pad, paddingBottom:28}}>
+          <View style={{flexDirection:'row', alignItems:'center',
+            justifyContent:'space-between', marginBottom:10}}>
+            <SectionTitle style={{marginBottom:0}}>{section.title}</SectionTitle>
+            <TouchableOpacity onPress={() => navigation.navigate('Grades')}>
+              <Text style={{fontSize:12, color:C.acc, fontWeight:'600'}}>전체보기</Text>
+            </TouchableOpacity>
+          </View>
+          {section.cards.length === 0 && (
+            <Text style={{fontSize:13, color:C.s3}}>{section.empty}</Text>
+          )}
+          {section.cards.map(g => {
+            const up = g.delta > 0
+            const down = g.delta < 0
+            return (
+              <TouchableOpacity key={`${section.key}-${g.studentId}-${g.examId}`} activeOpacity={0.8}
+                onPress={() => navigation.navigate('Grades')}>
+                <Card style={{padding:14, marginBottom:8}}>
+                  <View style={{flexDirection:'row', justifyContent:'space-between', alignItems:'center'}}>
+                    <View style={{flex:1, paddingRight:10}}>
+                      <Text style={{fontSize:13, fontWeight:'700', color:C.navy}} numberOfLines={1}>{g.title}</Text>
+                      <Text style={{fontSize:11, color:C.s3, marginTop:3}}>
+                        {g.studentName} · {g.date}{g.kindLabel ? ` · ${g.kindLabel}` : ''}
+                      </Text>
+                    </View>
+                    <View style={{alignItems:'flex-end'}}>
+                      <Text style={{fontSize:18, fontWeight:'800', color:C.navy}}>
+                        {g.score == null ? '미응시' : g.score}
+                        {g.score != null && <Text style={{fontSize:11, color:C.s3, fontWeight:'600'}}>/{g.maxScore}</Text>}
+                      </Text>
+                      {g.delta != null && (
+                        <Text style={{fontSize:11, fontWeight:'700', color: up ? C.ok : down ? C.err : C.s2, marginTop:2}}>
+                          {up ? `▲ ${g.delta}` : down ? `▼ ${Math.abs(g.delta)}` : '변동 없음'}
+                        </Text>
+                      )}
+                    </View>
+                  </View>
+                  {sectionLine(g.sectionScores) ? (
+                    <Text style={{fontSize:11, color:C.s2, marginTop:8, lineHeight:18}}>
+                      {sectionLine(g.sectionScores)}
+                    </Text>
+                  ) : null}
+                </Card>
+              </TouchableOpacity>
+            )
+          })}
+        </View>
+        ))}
       </ScrollView>
     </SafeAreaView>
   )
@@ -800,11 +1225,12 @@ function HomeScreen({navigation}) {
 /* ══════════════════════════════════════════════════════
    공지사항
 ══════════════════════════════════════════════════════ */
-function NoticeScreen() {
+function NoticeScreen({ route }) {
   const r = useResponsive()
   const {students, homeData, fetchHome} = useStore()
   const [filter, setFilter] = useState('전체')
   const [detail, setDetail] = useState(null)
+  const initialNoticeId = route?.params?.noticeId
 
   useFocusEffect(
     useCallback(() => {
@@ -818,6 +1244,14 @@ function NoticeScreen() {
   // '자기 반' 탭에서는 해당 반(target) 공지만 표시 (전체 공지는 제외)
   const list = filter==='전체' ? allNotices
     : allNotices.filter(n => (n.targets||[]).includes(filter))
+
+  useEffect(() => {
+    if (!initialNoticeId || detail || allNotices.length === 0) return
+    const found = allNotices.find(n => String(n.id) === String(initialNoticeId))
+    if (found) {
+      setDetail(found)
+    }
+  }, [initialNoticeId, allNotices, detail])
 
   if (detail) return (
     <SafeAreaView style={{flex:1, backgroundColor:'#fff'}} edges={SAFE_TAB}>
@@ -845,9 +1279,45 @@ function NoticeScreen() {
         </Text>
         <View style={{height:1, backgroundColor:C.bd, marginHorizontal:r.pad, marginBottom:14}}/>
         <Text style={{fontSize:14, color:C.slate, lineHeight:24,
-          paddingHorizontal:r.pad, paddingBottom:40}}>
+          paddingHorizontal:r.pad, paddingBottom:16}}>
           {detail.body}
         </Text>
+        {!!(detail.files?.length || detail.imageUrl) && (
+          <View style={{paddingHorizontal:r.pad, paddingBottom:40, gap:10}}>
+            <Text style={{fontSize:13, fontWeight:'700', color:C.navy, marginBottom:2}}>
+              첨부파일 {(detail.files?.length || (detail.imageUrl ? 1 : 0))}개
+            </Text>
+            {(detail.files?.length
+              ? detail.files
+              : [{fileName:'image', contentType:'image/*', data:detail.imageUrl}]
+            ).map((f, i) => {
+              const isImg = (f.contentType||'').startsWith('image/') || String(f.data||'').startsWith('data:image/')
+              if (isImg && f.data) {
+                return (
+                  <Image
+                    key={f.id ?? `${f.fileName}-${i}`}
+                    source={{uri: f.data}}
+                    style={{width:'100%', height:200, borderRadius:10, backgroundColor:C.bg3}}
+                    resizeMode="cover"
+                  />
+                )
+              }
+              return (
+                <View key={f.id ?? `${f.fileName}-${i}`}
+                  style={{flexDirection:'row', alignItems:'center', gap:10, padding:12,
+                    borderRadius:10, borderWidth:1, borderColor:C.bd, backgroundColor:'#fff'}}>
+                  <View style={{width:36, height:36, borderRadius:8, backgroundColor:C.acc2,
+                    alignItems:'center', justifyContent:'center'}}>
+                    <Text style={{fontSize:10, fontWeight:'800', color:C.acc}}>FILE</Text>
+                  </View>
+                  <Text style={{flex:1, fontSize:13, fontWeight:'600', color:C.navy}} numberOfLines={1}>
+                    {f.fileName || '첨부파일'}
+                  </Text>
+                </View>
+              )
+            })}
+          </View>
+        )}
       </ScrollView>
     </SafeAreaView>
   )
@@ -855,14 +1325,14 @@ function NoticeScreen() {
   return (
     <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}
-        style={{backgroundColor:'#fff', borderBottomWidth:1, borderBottomColor:C.bd,
+        style={{backgroundColor:C.bg1, borderBottomWidth:1, borderBottomColor:C.bd,
           maxHeight:48, flexGrow:0}}
         contentContainerStyle={{paddingHorizontal:Math.max(6, r.pad - 8)}}>
         {tabs.map(t => (
           <TouchableOpacity key={t} onPress={() => setFilter(t)}
             style={{paddingHorizontal:r.isCompact ? 10 : 14, paddingVertical:13,
               borderBottomWidth:2.5, borderBottomColor:filter===t?C.acc:'transparent'}}>
-            <Text style={{fontSize:12, color:filter===t?C.acc:C.s2,
+            <Text style={{fontSize:UI.font.sm, color:filter===t?C.acc:C.s2,
               fontWeight:filter===t?'700':'500'}}>{t}</Text>
           </TouchableOpacity>
         ))}
@@ -901,12 +1371,14 @@ function NoticeScreen() {
 }
 
 /* ══════════════════════════════════════════════════════
-   수납 (어드민 fees 반영)
+   클래스 알림장
 ══════════════════════════════════════════════════════ */
-function PaymentScreen() {
+function ClassNoticeScreen({ route }) {
   const r = useResponsive()
-  const {students, fetchHome} = useStore()
-  const [openSid, setOpenSid] = useState(students[0]?.sid ?? null)
+  const {students, homeData, fetchHome} = useStore()
+  const [filter, setFilter] = useState('전체')
+  const [detail, setDetail] = useState(null)
+  const initialNoticeId = route?.params?.classNoticeId
 
   useFocusEffect(
     useCallback(() => {
@@ -914,138 +1386,185 @@ function PaymentScreen() {
     }, [fetchHome])
   )
 
-  const ym = new Date().toLocaleString('ko-KR', {year:'numeric', month:'long'})
-  const totalCharge = students.reduce((a,s) => a+s.fees.tuition.amount+s.fees.book.amount, 0)
-  const totalPaid   = students.reduce((a,s) =>
-    a+(s.fees.tuition.paid?s.fees.tuition.amount:0)+(s.fees.book.paid?s.fees.book.amount:0), 0)
-  const pct = totalCharge>0 ? Math.round(totalPaid/totalCharge*100) : 0
+  const allNotices = homeData?.classNotices || []
+  const myClasses = [...new Set(students.map(s => s.cls).filter(Boolean))]
+  const tabs = ['전체', ...myClasses]
+  const list = filter==='전체' ? allNotices
+    : allNotices.filter(n => (n.targets||[]).includes(filter))
+
+  useEffect(() => {
+    if (!initialNoticeId || detail || allNotices.length === 0) return
+    const found = allNotices.find(n => String(n.id) === String(initialNoticeId))
+    if (found) {
+      setDetail(found)
+    }
+  }, [initialNoticeId, allNotices, detail])
+
+  if (detail) return (
+    <SafeAreaView style={{flex:1, backgroundColor:'#fff'}} edges={SAFE_TAB}>
+      <View style={{flexDirection:'row', alignItems:'center', justifyContent:'space-between',
+        padding:12, paddingHorizontal:r.pad, borderBottomWidth:1, borderBottomColor:C.bd}}>
+        <TouchableOpacity onPress={() => setDetail(null)}
+          style={{width:36, height:36, borderRadius:18, backgroundColor:C.bg3,
+            alignItems:'center', justifyContent:'center'}}>
+          <Text style={{fontSize:18, color:C.navy, fontWeight:'700'}}>←</Text>
+        </TouchableOpacity>
+        <Text style={{fontSize:15, fontWeight:'700', color:C.navy}}>클래스 알림장</Text>
+        <View style={{width:36}}/>
+      </View>
+      <ScrollView>
+        <View style={{flexDirection:'row', gap:6, flexWrap:'wrap', alignItems:'center',
+          padding:r.pad, paddingBottom:6}}>
+          {detail.targets.map(t =>
+            <Bdg key={t} label={t} color={t!=='전체'?C.acc:C.s2} bg={t!=='전체'?C.acc2:C.bg3}/>
+          )}
+          <Text style={{marginLeft:'auto', fontSize:10, color:C.s3}}>{detail.date}</Text>
+        </View>
+        <Text style={{fontSize:r.isNarrow ? 18 : 20, fontWeight:'800', color:C.navy,
+          padding:r.pad, paddingTop:6, paddingBottom:14, lineHeight:28}}>
+          {detail.title}
+        </Text>
+        <View style={{height:1, backgroundColor:C.bd, marginHorizontal:r.pad, marginBottom:14}}/>
+        <Text style={{fontSize:14, color:C.slate, lineHeight:24,
+          paddingHorizontal:r.pad, paddingBottom:16}}>
+          {detail.body}
+        </Text>
+        {!!(detail.files?.length || detail.imageUrl) && (
+          <View style={{paddingHorizontal:r.pad, paddingBottom:40, gap:10}}>
+            <Text style={{fontSize:13, fontWeight:'700', color:C.navy, marginBottom:2}}>
+              첨부파일 {(detail.files?.length || (detail.imageUrl ? 1 : 0))}개
+            </Text>
+            {(detail.files?.length
+              ? detail.files
+              : [{fileName:'image', contentType:'image/*', data:detail.imageUrl}]
+            ).map((f, i) => {
+              const isImg = (f.contentType||'').startsWith('image/') || String(f.data||'').startsWith('data:image/')
+              if (isImg && f.data) {
+                return (
+                  <Image
+                    key={f.id ?? `${f.fileName}-${i}`}
+                    source={{uri: f.data}}
+                    style={{width:'100%', height:200, borderRadius:10, backgroundColor:C.bg3}}
+                    resizeMode="cover"
+                  />
+                )
+              }
+              return (
+                <View key={f.id ?? `${f.fileName}-${i}`}
+                  style={{flexDirection:'row', alignItems:'center', gap:10, padding:12,
+                    borderRadius:10, borderWidth:1, borderColor:C.bd, backgroundColor:'#fff'}}>
+                  <View style={{width:36, height:36, borderRadius:8, backgroundColor:C.acc2,
+                    alignItems:'center', justifyContent:'center'}}>
+                    <Text style={{fontSize:10, fontWeight:'800', color:C.acc}}>FILE</Text>
+                  </View>
+                  <Text style={{flex:1, fontSize:13, fontWeight:'600', color:C.navy}} numberOfLines={1}>
+                    {f.fileName || '첨부파일'}
+                  </Text>
+                </View>
+              )
+            })}
+          </View>
+        )}
+      </ScrollView>
+    </SafeAreaView>
+  )
 
   return (
     <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
-      <ScrollView showsVerticalScrollIndicator={false}>
-        {/* 요약 카드 */}
-        <View style={{backgroundColor:C.navy, margin:r.pad, borderRadius:18, padding:r.isCompact ? 14 : 18}}>
-          <Text style={{fontSize:11, color:'rgba(255,255,255,0.5)', marginBottom:2}}>이번달 납부 현황</Text>
-          <Text style={{fontSize:r.isNarrow ? 16 : 18, fontWeight:'800', color:'#fff', marginBottom:16}}>{ym}</Text>
-          <View style={{flexDirection:'row', justifyContent:'space-around', marginBottom:14, flexWrap:'wrap', rowGap:10}}>
-            {[{l:'청구금액',v:totalCharge,c:'#fff'},
-              {l:'납부금액',v:totalPaid,  c:'#a78bfa'},
-              {l:'미납금액',v:totalCharge-totalPaid,c:'#f87171'},
-            ].map(it => (
-              <View key={it.l} style={{alignItems:'center', minWidth:r.isNarrow ? '28%' : undefined}}>
-                <Text style={{fontSize:r.isNarrow ? 9 : 10, color:'rgba(255,255,255,0.5)', marginBottom:3}}>{it.l}</Text>
-                <Text style={{fontSize:r.isNarrow ? 11 : 13, fontWeight:'700', color:it.c}}>
-                  {it.v.toLocaleString()}원
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}
+        style={{backgroundColor:C.bg1, borderBottomWidth:1, borderBottomColor:C.bd,
+          maxHeight:48, flexGrow:0}}
+        contentContainerStyle={{paddingHorizontal:Math.max(6, r.pad - 8)}}>
+        {tabs.map(t => (
+          <TouchableOpacity key={t} onPress={() => setFilter(t)}
+            style={{paddingHorizontal:r.isCompact ? 10 : 14, paddingVertical:13,
+              borderBottomWidth:2.5, borderBottomColor:filter===t?C.acc:'transparent'}}>
+            <Text style={{fontSize:UI.font.sm, color:filter===t?C.acc:C.s2,
+              fontWeight:filter===t?'700':'500'}}>{t}</Text>
+          </TouchableOpacity>
+        ))}
+      </ScrollView>
+      <ScrollView>
+        <View style={{padding:Math.max(10, r.pad - 4)}}>
+          {list.length===0 && (
+            <View style={{alignItems:'center', paddingVertical:40}}>
+              <Text style={{fontSize:36, marginBottom:8}}>📒</Text>
+              <Text style={{fontSize:14, color:C.s3}}>클래스 알림장이 없습니다.</Text>
+            </View>
+          )}
+          {list.map(n => (
+            <TouchableOpacity key={n.id} onPress={() => setDetail(n)} activeOpacity={0.85}>
+              <Card style={{padding:14, marginBottom:10}}>
+                <View style={{flexDirection:'row', gap:5, alignItems:'center',
+                  marginBottom:8, flexWrap:'wrap'}}>
+                  {n.targets.map(t =>
+                    <Bdg key={t} label={t} color={t!=='전체'?C.acc:C.s2} bg={t!=='전체'?C.acc2:C.bg3}/>
+                  )}
+                  {!!(n.files?.length || n.imageUrl) && (
+                    <Bdg label={`첨부 ${n.files?.length || 1}`} color={C.s2} bg={C.bg3}/>
+                  )}
+                  <Text style={{marginLeft:'auto', fontSize:10, color:C.s3}}>{n.date}</Text>
+                </View>
+                <Text style={{fontSize:14, fontWeight:'700', color:C.navy, marginBottom:5}}>
+                  {n.title}
                 </Text>
-              </View>
-            ))}
-          </View>
-          <ProgBar pct={pct} color="#a78bfa" trackColor="rgba(255,255,255,0.15)"/>
-          <Text style={{fontSize:10, color:'rgba(255,255,255,0.4)',
-            textAlign:'right', marginTop:4}}>수납률 {pct}%</Text>
-        </View>
-
-        <View style={{padding:r.pad}}>
-          <SectionTitle>학생별 수납 현황</SectionTitle>
-          {students.map(st => {
-            const cc = clsCfg(st.cls)
-            const ps = payBadge(st.fees)
-            const isOpen = openSid===st.sid
-            const stuTotal = st.fees.tuition.amount+st.fees.book.amount
-            const stuPaid  = (st.fees.tuition.paid?st.fees.tuition.amount:0)
-                           + (st.fees.book.paid?st.fees.book.amount:0)
-            const stuPct   = stuTotal>0?Math.round(stuPaid/stuTotal*100):0
-            const unpaid   = stuTotal-stuPaid
-
-            return (
-              <Card key={st.sid} style={{marginBottom:10}}>
-                <TouchableOpacity onPress={() => setOpenSid(isOpen?null:st.sid)}
-                  activeOpacity={0.8}
-                  style={{flexDirection:'row', alignItems:'center', gap:11, padding:14}}>
-                  <View style={{width:40, height:40, borderRadius:20,
-                    backgroundColor:cc.bg, alignItems:'center', justifyContent:'center'}}>
-                    <Text style={{fontSize:16, fontWeight:'700', color:cc.tc}}>{st.name[0]}</Text>
-                  </View>
-                  <View style={{flex:1}}>
-                    <View style={{flexDirection:'row', alignItems:'center', gap:7, marginBottom:2}}>
-                      <Text style={{fontSize:14, fontWeight:'700', color:C.navy}}>{st.name}</Text>
-                      <Bdg label={st.cls} color={cc.tc} bg={cc.bg}/>
-                    </View>
-                    <Text style={{fontSize:11, color:C.s2, marginBottom:5}}>
-                      {st.grade}
-                    </Text>
-                    <ProgBar pct={stuPct} color={C.acc} trackColor={C.bg3}/>
-                  </View>
-                  <Bdg label={ps.label} color={ps.color} bg={ps.bg}/>
-                  <Text style={{fontSize:11, color:C.s3, marginLeft:4}}>{isOpen?'▲':'▼'}</Text>
-                </TouchableOpacity>
-
-                {isOpen && (
-                  <View style={{borderTopWidth:1, borderTopColor:C.bd, padding:14, gap:10}}>
-                    {[st.fees.tuition, st.fees.book].map(f => (
-                      <View key={f.label}
-                        style={{flexDirection:'row', alignItems:'center', gap:8}}>
-                        <Text style={{flex:1, fontSize:13, color:C.s2}}>{f.label}</Text>
-                        <Text style={{fontSize:13, fontWeight:'600', color:C.navy}}>
-                          {f.amount.toLocaleString()}원
-                        </Text>
-                        <Bdg label={f.paid?'✓ 완납':'✕ 미납'}
-                          color={f.paid?C.ok:C.err} bg={f.paid?C.ok2:C.err2}/>
-                      </View>
-                    ))}
-                    <View style={{flexDirection:'row', alignItems:'center',
-                      borderTopWidth:1, borderTopColor:C.bd, paddingTop:10}}>
-                      <Text style={{flex:1, fontSize:13, fontWeight:'700', color:C.navy}}>합계</Text>
-                      <Text style={{fontSize:15, fontWeight:'800', color:C.navy}}>
-                        {stuTotal.toLocaleString()}원
-                      </Text>
-                    </View>
-                    {unpaid>0 && (
-                      <TouchableOpacity activeOpacity={0.85}
-                        onPress={() => Alert.alert('결제 완료','카드결제가 완료되었습니다.')}
-                        style={{backgroundColor:C.acc, borderRadius:10,
-                          paddingVertical:12, alignItems:'center'}}>
-                        <Text style={{fontSize:14, fontWeight:'700', color:'#fff'}}>
-                          💳  카드결제  {unpaid.toLocaleString()}원
-                        </Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                )}
+                <Text style={{fontSize:12, color:C.s2, lineHeight:18}} numberOfLines={2}>
+                  {(n.body||'').split('\n')[0]}
+                </Text>
               </Card>
-            )
-          })}
-
-          {/* 납부 이력 */}
-          <SectionTitle style={{marginTop:8}}>납부 이력</SectionTitle>
-          <Card>
-            {[
-              {month:'2024년 2월', amount:693000, status:'완납'},
-              {month:'2024년 1월', amount:693000, status:'완납'},
-            ].map((h,i) => (
-              <View key={h.month}
-                style={{flexDirection:'row', alignItems:'center', padding:13,
-                  borderTopWidth:i>0?1:0, borderTopColor:C.bd}}>
-                <Text style={{flex:1, fontSize:13, color:C.s2}}>{h.month}</Text>
-                <Text style={{fontSize:13, fontWeight:'600', color:C.navy, marginRight:8}}>
-                  {h.amount.toLocaleString()}원
-                </Text>
-                <Bdg label={h.status} color={C.ok} bg={C.ok2}/>
-              </View>
-            ))}
-          </Card>
+            </TouchableOpacity>
+          ))}
         </View>
       </ScrollView>
     </SafeAreaView>
   )
 }
 
-/* ══════════════════════════════════════════════════════
-   일별 통합 카드 (출석 + 숙제 + 날짜별 알림)
-══════════════════════════════════════════════════════ */
-function DayCard({rec, hwMap}) {
-  const [open, setOpen] = useState(false)
+function StudentTabs({students, sid, onChange}) {
+  if (students.length <= 1) return null
+  return (
+    <View style={{flexDirection:'row', backgroundColor:C.bg1,
+      borderBottomWidth:1, borderBottomColor:C.bd}}>
+      {students.map(st => (
+        <TouchableOpacity key={st.sid} onPress={() => onChange(st.sid)}
+          style={{flex:1, paddingVertical:12, alignItems:'center',
+            borderBottomWidth:2.5,
+            borderBottomColor:sid===st.sid?C.acc:'transparent'}}>
+          <Text style={{fontSize:12,
+            color:sid===st.sid?C.acc:C.s2,
+            fontWeight:sid===st.sid?'700':'500'}}>{st.name}</Text>
+        </TouchableOpacity>
+      ))}
+    </View>
+  )
+}
 
+function StudentHero({stu, children}) {
+  const r = useResponsive()
+  const cc = stu ? clsCfg(stu.cls) : {bg:C.bg3, tc:C.s2}
+  return (
+    <View style={{backgroundColor:cc.bg, padding:r.padLg,
+      borderBottomLeftRadius:20, borderBottomRightRadius:20}}>
+      <View style={{flexDirection:'row', alignItems:'center', gap:12, marginBottom:children ? 14 : 0}}>
+        <View style={{width:48, height:48, borderRadius:24,
+          backgroundColor:'rgba(255,255,255,0.3)',
+          alignItems:'center', justifyContent:'center'}}>
+          <Text style={{fontSize:20, fontWeight:'800', color:cc.tc}}>{stu?.name?.[0]}</Text>
+        </View>
+        <View style={{flex:1}}>
+          <Text style={{fontSize:17, fontWeight:'800', color:cc.tc}}>{stu?.name}</Text>
+          <Text style={{fontSize:12, color:cc.tc+'BB', marginTop:1}}>
+            {stu?.cls} · {stu?.grade}
+          </Text>
+        </View>
+      </View>
+      {children}
+    </View>
+  )
+}
+
+function AttendDayCard({rec}) {
+  const [open, setOpen] = useState(false)
   const statusCfg = {
     출석:{color:C.ok,  bg:C.ok2,  icon:'✅'},
     지각:{color:C.warn,bg:C.warn2,icon:'⏰'},
@@ -1053,18 +1572,15 @@ function DayCard({rec, hwMap}) {
     결석:{color:C.err, bg:C.err2, icon:'❌'},
     공결:{color:C.s2,  bg:C.bg3,  icon:'📋'},
   }
-  const meta    = statusCfg[rec.status] || statusCfg['출석']
-  const d       = new Date(rec.date)
-  const hw      = hwMap ? hwMap[rec.date] : null
-  const hasMore = !!(rec.note || hw)
+  const meta = (rec.status && statusCfg[rec.status]) ? statusCfg[rec.status] : {color:C.acc, bg:C.acc2, icon:'📅'}
+  const d = new Date(rec.date)
+  const hasMore = !!rec.note
 
   return (
     <Card style={{marginBottom:10, borderLeftWidth:4, borderLeftColor:meta.color}}>
-      {/* 메인 행 */}
       <TouchableOpacity onPress={() => hasMore && setOpen(v=>!v)}
         activeOpacity={hasMore?0.7:1}
         style={{flexDirection:'row', alignItems:'center', gap:10, padding:12}}>
-        {/* 날짜 박스 */}
         <View style={{width:44, height:44, borderRadius:10, backgroundColor:meta.bg,
           alignItems:'center', justifyContent:'center', flexShrink:0}}>
           <Text style={{fontSize:14, fontWeight:'800', color:meta.color, lineHeight:17}}>
@@ -1072,64 +1588,76 @@ function DayCard({rec, hwMap}) {
           </Text>
           <Text style={{fontSize:9, fontWeight:'600', color:meta.color}}>{DAY[d.getDay()]}</Text>
         </View>
-        {/* 뱃지 */}
         <View style={{flex:1, flexDirection:'row', flexWrap:'wrap', gap:5}}>
-          <Bdg label={`${meta.icon} ${rec.status}`} color={meta.color} bg={meta.bg}/>
-          {hw && (
-            <Bdg label={hw.done?'✓ 숙제완료':'! 숙제미완료'}
-              color={hw.done?C.ok:C.err} bg={hw.done?C.ok2:C.err2}/>
-          )}
+          {rec.status ? <Bdg label={`${meta.icon} ${rec.status}`} color={meta.color} bg={meta.bg}/> : null}
         </View>
         {hasMore && <Text style={{fontSize:12, color:C.s3}}>{open?'▲':'▽'}</Text>}
       </TouchableOpacity>
-
-      {/* 사유 미리보기 */}
       {!open && rec.note && (
         <View style={{paddingHorizontal:12, paddingBottom:10}}>
           <Text style={{fontSize:11, color:C.s2}}>📌 {rec.note}</Text>
         </View>
       )}
-
-      {/* 펼침 상세 */}
-      {open && (
+      {open && rec.note && (
         <View style={{borderTopWidth:1, borderTopColor:'rgba(0,0,0,0.05)'}}>
-          {rec.note && (
-            <View style={{flexDirection:'row', alignItems:'flex-start',
-              gap:10, padding:12, backgroundColor:meta.bg}}>
-              <Text style={{fontSize:16}}>{rec.status==='결석'?'🏥':'⚠️'}</Text>
-              <View style={{flex:1}}>
-                <Text style={{fontSize:10, fontWeight:'700', color:C.s3, marginBottom:3}}>
-                  {rec.status==='결석'?'결석 사유':'지각 사유'}
-                </Text>
-                <Text style={{fontSize:13, color:meta.color}}>{rec.note}</Text>
-              </View>
+          <View style={{flexDirection:'row', alignItems:'flex-start',
+            gap:10, padding:12, backgroundColor:meta.bg}}>
+            <Text style={{fontSize:16}}>{rec.status==='결석'?'🏥':'⚠️'}</Text>
+            <View style={{flex:1}}>
+              <Text style={{fontSize:10, fontWeight:'700', color:C.s3, marginBottom:3}}>
+                {rec.status==='결석'?'결석 사유':'지각 사유'}
+              </Text>
+              <Text style={{fontSize:13, color:meta.color}}>{rec.note}</Text>
             </View>
-          )}
-          {hw && (
-            <View style={{flexDirection:'row', alignItems:'flex-start', gap:10,
-              padding:12, backgroundColor:hw.done?C.ok2:C.err2}}>
-              <Text style={{fontSize:16}}>📝</Text>
-              <View style={{flex:1}}>
-                <Text style={{fontSize:10, fontWeight:'700', color:C.s3, marginBottom:3}}>숙제</Text>
-                <Text style={{fontSize:13, color:C.navy, marginBottom:8}}>{hw.title}</Text>
-                <View style={{backgroundColor:hw.done?C.ok:C.err, borderRadius:99,
-                  paddingHorizontal:10, paddingVertical:3, alignSelf:'flex-start'}}>
-                  <Text style={{fontSize:11, fontWeight:'800', color:'#fff'}}>
-                    {hw.done?'✓ 완료':'✕ 미완료'}
-                  </Text>
-                </View>
-                {hw.comment ? (
-                  <View style={{marginTop:8, backgroundColor:'rgba(108,99,255,0.08)',
-                    borderRadius:9, padding:9, borderLeftWidth:3, borderLeftColor:C.acc}}>
-                    <Text style={{fontSize:10, fontWeight:'700', color:C.acc, marginBottom:3}}>
-                      선생님 코멘트
-                    </Text>
-                    <Text style={{fontSize:12, color:C.navy, lineHeight:18}}>{hw.comment}</Text>
-                  </View>
-                ) : null}
-              </View>
+          </View>
+        </View>
+      )}
+    </Card>
+  )
+}
+
+function HomeworkCard({item}) {
+  const [open, setOpen] = useState(false)
+  const done = !!item.done
+  const color = done ? C.ok : C.err
+  const bg = done ? C.ok2 : C.err2
+  const d = new Date(item.date)
+  const hasMore = !!(item.comment || item.title)
+
+  return (
+    <Card style={{marginBottom:10, borderLeftWidth:4, borderLeftColor:color}}>
+      <TouchableOpacity onPress={() => hasMore && setOpen(v=>!v)}
+        activeOpacity={hasMore?0.7:1}
+        style={{flexDirection:'row', alignItems:'center', gap:10, padding:12}}>
+        <View style={{width:44, height:44, borderRadius:10, backgroundColor:bg,
+          alignItems:'center', justifyContent:'center', flexShrink:0}}>
+          <Text style={{fontSize:14, fontWeight:'800', color:color, lineHeight:17}}>
+            {d.getDate()}
+          </Text>
+          <Text style={{fontSize:9, fontWeight:'600', color:color}}>{DAY[d.getDay()]}</Text>
+        </View>
+        <View style={{flex:1}}>
+          <Text style={{fontSize:13, fontWeight:'700', color:C.navy, marginBottom:4}} numberOfLines={1}>
+            {item.title || '숙제'}
+          </Text>
+          <Bdg label={done?'✓ 완료':'! 미완료'} color={color} bg={bg}/>
+        </View>
+        {hasMore && <Text style={{fontSize:12, color:C.s3}}>{open?'▲':'▽'}</Text>}
+      </TouchableOpacity>
+      {open && (
+        <View style={{borderTopWidth:1, borderTopColor:'rgba(0,0,0,0.05)', padding:12, backgroundColor:bg}}>
+          {item.title ? (
+            <Text style={{fontSize:13, color:C.navy, marginBottom:item.comment ? 8 : 0}}>{item.title}</Text>
+          ) : null}
+          {item.comment ? (
+            <View style={{backgroundColor:'rgba(108,99,255,0.08)',
+              borderRadius:9, padding:9, borderLeftWidth:3, borderLeftColor:C.acc}}>
+              <Text style={{fontSize:10, fontWeight:'700', color:C.acc, marginBottom:3}}>
+                선생님 코멘트
+              </Text>
+              <Text style={{fontSize:12, color:C.navy, lineHeight:18}}>{item.comment}</Text>
             </View>
-          )}
+          ) : null}
         </View>
       )}
     </Card>
@@ -1137,95 +1665,75 @@ function DayCard({rec, hwMap}) {
 }
 
 /* ══════════════════════════════════════════════════════
-   출석·숙제 (어드민 attendSheets + homeworkSheets 반영)
+   출석
 ══════════════════════════════════════════════════════ */
+function FilterChips({chips, filter, setFilter}) {
+  const r = useResponsive()
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{flexDirection:'row', gap:8, paddingHorizontal:r.pad, paddingBottom:8}}>
+      {chips.map(chip => {
+        const on = filter===chip.key
+        return (
+          <TouchableOpacity key={chip.key} onPress={() => setFilter(chip.key)}
+            activeOpacity={0.75}
+            style={{flexDirection:'row', alignItems:'center', gap:5,
+              paddingHorizontal:r.isCompact ? 10 : 12, paddingVertical:7, borderRadius:99,
+              backgroundColor:on?chip.ab:'#fff',
+              borderWidth:1, borderColor:on?chip.ac:C.bd}}>
+            <Text style={{fontSize:r.isNarrow ? 11 : 12, color:on?chip.ac:C.s2,
+              fontWeight:on?'700':'500'}}>{chip.label}</Text>
+            <View style={{paddingHorizontal:6, paddingVertical:2, borderRadius:99,
+              backgroundColor:on?chip.ac:C.bg3}}>
+              <Text style={{fontSize:10, fontWeight:'700',
+                color:on?'#fff':C.s2}}>{chip.cnt}</Text>
+            </View>
+          </TouchableOpacity>
+        )
+      })}
+    </ScrollView>
+  )
+}
+
 function AttendScreen() {
   const r = useResponsive()
-  const {students, attendData, hwData, fetchAttend, fetchHomework} = useStore()
-  const [sid, setSid]       = useState(students[0]?.sid ?? 0)
+  const {students, attendData, fetchAttend} = useStore()
+  const [sid, setSid] = useState(students[0]?.sid ?? 0)
   const [filter, setFilter] = useState('all')
-
   const stu = students.find(s => s.sid===sid)
   const cc  = stu ? clsCfg(stu.cls) : {bg:C.bg3, tc:C.s2}
 
-  // 화면 포커스(탭 전환/복귀) 시에도 최신 데이터 조회
   useFocusEffect(
     useCallback(() => {
-      if (sid != null) {
-        fetchAttend(sid)
-        fetchHomework(sid)
-      }
-    }, [sid, fetchAttend, fetchHomework])
+      if (sid != null) fetchAttend(sid)
+    }, [sid, fetchAttend])
   )
 
-  // API 출석 기록
-  const recs = (attendData[sid] || []).map(r => ({
-    date: r.date, status: r.status, note: r.note
-  }))
-
-  // API 숙제 기록 (날짜 기준 맵)
-  const hwMap = {}
-  ;(hwData[sid] || []).forEach(r => { hwMap[r.date] = r })
-
+  const recs = [...(attendData[sid] || [])]
+    .map(r => ({ date: r.date, status: r.status, note: r.note }))
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
   const present = recs.filter(r=>r.status==='출석').length
   const late    = recs.filter(r=>r.status==='지각'||r.status==='조퇴').length
   const absent  = recs.filter(r=>r.status==='결석').length
   const rate    = recs.length>0 ? Math.round(present/recs.length*100) : 0
   const rateCol = rate>=80?C.ok:rate>=60?C.warn:C.err
-
-  const hwRecs = recs.filter(r => hwMap[r.date])
-  const hwDone = hwRecs.filter(r => hwMap[r.date]?.done).length
-  const hwRate = hwRecs.length>0 ? Math.round(hwDone/hwRecs.length*100) : 0
-  const hwCol  = hwRate>=80?C.ok:C.warn
-
   const filtered = recs.filter(r => {
-    const hw = hwMap[r.date]
-    if (filter==='missing') return hw && !hw.done
-    if (filter==='done')    return hw?.done
-    return true
+    if (filter==='all') return true
+    if (filter==='지각') return r.status==='지각' || r.status==='조퇴'
+    return r.status === filter
   })
-
-  const CHIPS = [
-    {key:'all',    label:'전체',   cnt:recs.length,           ac:C.acc, ab:C.acc2},
-    {key:'missing',label:'미완료', cnt:hwRecs.length-hwDone,  ac:C.err, ab:C.err2},
-    {key:'done',   label:'완료',   cnt:hwDone,                ac:C.ok,  ab:C.ok2},
+  const chips = [
+    {key:'all',  label:'전체', cnt:recs.length, ac:C.acc, ab:C.acc2},
+    {key:'출석', label:'출석', cnt:present,     ac:C.ok,  ab:C.ok2},
+    {key:'지각', label:'지각', cnt:late,        ac:C.warn,ab:C.warn2},
+    {key:'결석', label:'결석', cnt:absent,      ac:C.err, ab:C.err2},
   ]
 
   return (
     <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
-      {students.length>1 && (
-        <View style={{flexDirection:'row', backgroundColor:'#fff',
-          borderBottomWidth:1, borderBottomColor:C.bd}}>
-          {students.map(st => (
-            <TouchableOpacity key={st.sid} onPress={() => setSid(st.sid)}
-              style={{flex:1, paddingVertical:12, alignItems:'center',
-                borderBottomWidth:2.5,
-                borderBottomColor:sid===st.sid?C.acc:'transparent'}}>
-              <Text style={{fontSize:12,
-                color:sid===st.sid?C.acc:C.s2,
-                fontWeight:sid===st.sid?'700':'500'}}>{st.name}</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      )}
-
+      <StudentTabs students={students} sid={sid} onChange={setSid}/>
       <ScrollView showsVerticalScrollIndicator={false}>
-        {/* 학생 헤더 */}
-        <View style={{backgroundColor:cc.bg, padding:r.padLg,
-          borderBottomLeftRadius:20, borderBottomRightRadius:20}}>
-          <View style={{flexDirection:'row', alignItems:'center', gap:12, marginBottom:14}}>
-            <View style={{width:48, height:48, borderRadius:24,
-              backgroundColor:'rgba(255,255,255,0.3)',
-              alignItems:'center', justifyContent:'center'}}>
-              <Text style={{fontSize:20, fontWeight:'800', color:cc.tc}}>{stu?.name[0]}</Text>
-            </View>
-            <View style={{flex:1}}>
-              <Text style={{fontSize:17, fontWeight:'800', color:cc.tc}}>{stu?.name}</Text>
-              <Text style={{fontSize:12, color:cc.tc+'BB', marginTop:1}}>
-                {stu?.cls} · {stu?.grade}
-              </Text>
-            </View>
-          </View>
+        <StudentHero stu={stu}>
           <View style={{flexDirection:'row', justifyContent:'space-around', marginBottom:12,
             flexWrap:'wrap', rowGap: r.isCompact ? 10 : 0}}>
             {[
@@ -1241,17 +1749,75 @@ function AttendScreen() {
             ))}
           </View>
           <ProgBar pct={rate} color={rateCol} trackColor="rgba(0,0,0,0.1)"/>
-        </View>
+        </StudentHero>
 
-        {/* 숙제 요약 */}
+        <View style={{height:12}}/>
+        <FilterChips chips={chips} filter={filter} setFilter={setFilter}/>
+        <Text style={{fontSize:11, color:C.s3, paddingHorizontal:r.pad, paddingBottom:6}}>
+          💡 사유가 있으면 카드를 탭해 확인할 수 있습니다
+        </Text>
+        <View style={{paddingHorizontal:r.pad, paddingBottom:32}}>
+          {filtered.length===0 && (
+            <View style={{alignItems:'center', paddingVertical:40}}>
+              <Text style={{fontSize:36, marginBottom:10}}>📭</Text>
+              <Text style={{fontSize:14, color:C.s3}}>출석 기록이 없습니다.</Text>
+            </View>
+          )}
+          {filtered.map(item => (
+            <AttendDayCard key={item.date} rec={item}/>
+          ))}
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  )
+}
+
+/* ══════════════════════════════════════════════════════
+   숙제
+══════════════════════════════════════════════════════ */
+function HomeworkScreen() {
+  const r = useResponsive()
+  const {students, hwData, fetchHomework} = useStore()
+  const [sid, setSid] = useState(students[0]?.sid ?? 0)
+  const [filter, setFilter] = useState('all')
+  const stu = students.find(s => s.sid===sid)
+
+  useFocusEffect(
+    useCallback(() => {
+      if (sid != null) fetchHomework(sid)
+    }, [sid, fetchHomework])
+  )
+
+  const recs = [...(hwData[sid] || [])]
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+  const hwDone = recs.filter(r => r.done).length
+  const missing = recs.length - hwDone
+  const hwRate = recs.length>0 ? Math.round(hwDone/recs.length*100) : 0
+  const hwCol  = hwRate>=80?C.ok:C.warn
+  const filtered = recs.filter(r => {
+    if (filter==='missing') return !r.done
+    if (filter==='done') return !!r.done
+    return true
+  })
+  const chips = [
+    {key:'all',    label:'전체',   cnt:recs.length, ac:C.acc, ab:C.acc2},
+    {key:'missing',label:'미완료', cnt:missing,     ac:C.err, ab:C.err2},
+    {key:'done',   label:'완료',   cnt:hwDone,      ac:C.ok,  ab:C.ok2},
+  ]
+
+  return (
+    <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
+      <StudentTabs students={students} sid={sid} onChange={setSid}/>
+      <ScrollView showsVerticalScrollIndicator={false}>
+        <StudentHero stu={stu}/>
         <Card style={{flexDirection:'row', alignItems:'center', gap:14,
           margin:r.pad, marginBottom:8, padding:r.isCompact ? 12 : 16}}>
           <View style={{flex:1}}>
             <Text style={{fontSize:14, fontWeight:'700', color:C.navy, marginBottom:3}}>
-              📝 숙제 완료 현황
+              숙제 완료 현황
             </Text>
             <Text style={{fontSize:12, color:C.s2, marginBottom:8}}>
-              전체 {hwRecs.length}개 · 완료 {hwDone}개 · 미완료 {hwRecs.length-hwDone}개
+              전체 {recs.length}개 · 완료 {hwDone}개 · 미완료 {missing}개
             </Text>
             <ProgBar pct={hwRate} color={hwCol} trackColor={C.bg3}/>
           </View>
@@ -1262,44 +1828,19 @@ function AttendScreen() {
             <Text style={{fontSize:9, color:C.s3}}>완료율</Text>
           </View>
         </Card>
-
-        {/* 필터 — 좁은 화면에서 가로 스크롤 */}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{flexDirection:'row', gap:8, paddingHorizontal:r.pad, paddingBottom:8}}>
-          {CHIPS.map(chip => {
-            const on = filter===chip.key
-            return (
-              <TouchableOpacity key={chip.key} onPress={() => setFilter(chip.key)}
-                activeOpacity={0.75}
-                style={{flexDirection:'row', alignItems:'center', gap:5,
-                  paddingHorizontal:r.isCompact ? 10 : 12, paddingVertical:7, borderRadius:99,
-                  backgroundColor:on?chip.ab:'#fff',
-                  borderWidth:1, borderColor:on?chip.ac:C.bd}}>
-                <Text style={{fontSize:r.isNarrow ? 11 : 12, color:on?chip.ac:C.s2,
-                  fontWeight:on?'700':'500'}}>{chip.label}</Text>
-                <View style={{paddingHorizontal:6, paddingVertical:2, borderRadius:99,
-                  backgroundColor:on?chip.ac:C.bg3}}>
-                  <Text style={{fontSize:10, fontWeight:'700',
-                    color:on?'#fff':C.s2}}>{chip.cnt}</Text>
-                </View>
-              </TouchableOpacity>
-            )
-          })}
-        </ScrollView>
-
+        <FilterChips chips={chips} filter={filter} setFilter={setFilter}/>
         <Text style={{fontSize:11, color:C.s3, paddingHorizontal:r.pad, paddingBottom:6}}>
-          💡 카드를 탭하면 숙제·알림 상세를 확인할 수 있습니다
+          💡 카드를 탭하면 숙제 내용과 선생님 코멘트를 확인할 수 있습니다
         </Text>
-
         <View style={{paddingHorizontal:r.pad, paddingBottom:32}}>
           {filtered.length===0 && (
             <View style={{alignItems:'center', paddingVertical:40}}>
-              <Text style={{fontSize:36, marginBottom:10}}>📭</Text>
-              <Text style={{fontSize:14, color:C.s3}}>해당 기록이 없습니다.</Text>
+              <Text style={{fontSize:36, marginBottom:10}}>📝</Text>
+              <Text style={{fontSize:14, color:C.s3}}>숙제 기록이 없습니다.</Text>
             </View>
           )}
-          {filtered.map(r => (
-            <DayCard key={r.date} rec={r} hwMap={hwMap}/>
+          {filtered.map(item => (
+            <HomeworkCard key={`${item.date}-${item.id || item.title}`} item={item}/>
           ))}
         </View>
       </ScrollView>
@@ -1313,12 +1854,15 @@ function AttendScreen() {
 function MyPageScreen() {
   const r = useResponsive()
   const {user, students, academy, logout, consultData,
-    notifPush, notifAttend, notifPay, notifHw,
+    notifPush, notifAttend, notifHw,
     toggleNotif, fetchConsult, requestConsult} = useStore()
+  const showConsult = parentMenuVisible(academy, 'consult')
+  const showAttendNotif = parentMenuVisible(academy, 'attend')
+  const showHwNotif = parentMenuVisible(academy, 'homework')
 
   useFocusEffect(
     useCallback(() => {
-      fetchConsult()
+      if (parentMenuVisible(useStore.getState().academy, 'consult')) fetchConsult()
     }, [fetchConsult])
   )
 
@@ -1335,6 +1879,7 @@ function MyPageScreen() {
   }
 
   const academyInfo = academy || {}
+  const logoUri = academyLogoUri(academyInfo)
 
   return (
     <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
@@ -1361,9 +1906,23 @@ function MyPageScreen() {
 
         {/* 학원 정보 */}
         <Card style={{margin:r.pad, marginBottom:0, padding:r.pad}}>
-          <Text style={{fontSize:15, fontWeight:'800', color:C.navy, marginBottom:4}}>
-            {academyInfo.name || 'Hi Academy'}
-          </Text>
+          <View style={{flexDirection:'row', alignItems:'center', gap:12, marginBottom:8}}>
+            {logoUri ? (
+              <Image
+                source={{uri: logoUri}}
+                style={{width:44, height:44, borderRadius:10, backgroundColor:C.bg3, borderWidth:1, borderColor:C.bd}}
+                resizeMode="cover"
+              />
+            ) : (
+              <View style={{width:44, height:44, borderRadius:10, backgroundColor:C.acc2,
+                alignItems:'center', justifyContent:'center'}}>
+                <Text style={{fontSize:18}}>🏫</Text>
+              </View>
+            )}
+            <Text style={{flex:1, fontSize:15, fontWeight:'800', color:C.navy}}>
+              {academyInfo.name || 'Hi Academy'}
+            </Text>
+          </View>
           {academyInfo.address && (
             <Text style={{fontSize:12, color:C.s2, marginBottom:3}}>📍 {academyInfo.address}</Text>
           )}
@@ -1399,7 +1958,8 @@ function MyPageScreen() {
             )
           })}
 
-          {/* 상담 현황 — API */}
+          {showConsult && (
+          <>
           <View style={{flexDirection:'row', alignItems:'center',
             justifyContent:'space-between', marginTop:8, marginBottom:10}}>
             <SectionTitle style={{marginBottom:0}}>상담 현황</SectionTitle>
@@ -1439,16 +1999,17 @@ function MyPageScreen() {
               </View>
             ))}
           </Card>
+          </>
+          )}
 
           {/* 알림 설정 */}
           <SectionTitle style={{marginTop:16}}>알림 설정</SectionTitle>
           <Card style={{marginBottom:4}}>
             {[
               {k:'notifPush',  v:notifPush,  label:'푸시 알림',  sub:'전체 알림 on/off'},
-              {k:'notifAttend',v:notifAttend,label:'출석 알림',  sub:'출석/결석 실시간 알림'},
-              {k:'notifPay',   v:notifPay,   label:'수납 알림',  sub:'납부 기한 안내'},
-              {k:'notifHw',    v:notifHw,    label:'숙제 알림',  sub:'숙제 미완료 알림'},
-            ].map((item,i) => (
+              showAttendNotif && {k:'notifAttend',v:notifAttend,label:'출석 알림',  sub:'출석/결석 실시간 알림'},
+              showHwNotif && {k:'notifHw',    v:notifHw,    label:'숙제 알림',  sub:'숙제 미완료 알림'},
+            ].filter(Boolean).map((item,i) => (
               <View key={item.k}
                 style={{flexDirection:'row', alignItems:'center',
                   paddingHorizontal:16, paddingVertical:13,
@@ -1488,10 +2049,223 @@ function MyPageScreen() {
               {text:'취소', style:'cancel'},
               {text:'로그아웃', style:'destructive', onPress:logout},
             ])}
-            style={{borderWidth:1.5, borderColor:C.err, borderRadius:12,
+            style={{borderWidth:1, borderColor:C.err, borderRadius:UI.radius.sm,
               paddingVertical:13, alignItems:'center', marginTop:20, marginBottom:8}}>
             <Text style={{fontSize:14, fontWeight:'600', color:C.err}}>로그아웃</Text>
           </TouchableOpacity>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  )
+}
+
+/* ══════════════════════════════════════════════════════
+   성적
+══════════════════════════════════════════════════════ */
+function sectionLine(sections) {
+  if (!sections || !sections.length) return null
+  return sections.map(s => {
+    const actual = s.score == null ? '—' : `${s.score}/${s.maxScore}`
+    const pct = s.percent == null ? '' : ` (${s.percent}%)`
+    return `${s.name} ${actual}${pct}`
+  }).join(' · ')
+}
+
+function GradesScreen() {
+  const r = useResponsive()
+  const {students, academy, gradeData, gradeError, fetchGrades} = useStore()
+  const [sid, setSid] = useState(students[0]?.sid ?? 0)
+  const showRegular = parentMenuVisible(academy, 'examsRegular')
+  const showDaily = parentMenuVisible(academy, 'examsDaily')
+  const [kindTab, setKindTab] = useState(showRegular ? 'ALL' : 'CLASS')
+
+  useFocusEffect(
+    useCallback(() => {
+      if (sid) fetchGrades(sid)
+    }, [sid, fetchGrades])
+  )
+
+  useEffect(() => {
+    if (!sid && students[0]?.sid) setSid(students[0].sid)
+  }, [students, sid])
+
+  useEffect(() => {
+    if (kindTab === 'ALL' && !showRegular && showDaily) setKindTab('CLASS')
+    if (kindTab === 'CLASS' && !showDaily && showRegular) setKindTab('ALL')
+  }, [kindTab, showRegular, showDaily])
+
+  const stu = students.find(s => s.sid === sid)
+  const hist = gradeData[sid]
+  const visibleItems = (hist?.items || []).filter(it => parentExamItemVisible(academy, it.kind))
+  const filtered = visibleItems.filter(it => isRegularExamKind(it.kind) ? kindTab === 'ALL' : kindTab === 'CLASS')
+  const stats = summarizeGradeItems(filtered)
+  const items = stats.items
+  const chrono = [...items].slice().reverse()
+  const maxBar = Math.max(100, ...chrono.map(it => it.maxScore || 100))
+  const dlt = stats.latestDelta
+  const kindTabs = [
+    showRegular && { key: 'ALL', label: '정기고사/모의고사' },
+    showDaily && { key: 'CLASS', label: '일일테스트' },
+  ].filter(Boolean)
+  const emptyTrend = kindTab === 'ALL' ? '아직 정기고사/모의고사 성적이 없습니다.' : '아직 일일테스트 성적이 없습니다.'
+  const emptyList = kindTab === 'ALL' ? '등록된 정기고사/모의고사 결과가 없습니다.' : '등록된 일일테스트 결과가 없습니다.'
+
+  return (
+    <SafeAreaView style={{flex:1, backgroundColor:C.bg2}} edges={SAFE_TAB}>
+      {students.length>1 && (
+        <View style={{flexDirection:'row', backgroundColor:C.bg1,
+          borderBottomWidth:1, borderBottomColor:C.bd}}>
+          {students.map(st => (
+            <TouchableOpacity key={st.sid} onPress={() => setSid(st.sid)}
+              style={{flex:1, paddingVertical:12, alignItems:'center',
+                borderBottomWidth:2.5,
+                borderBottomColor:sid===st.sid?C.acc:'transparent'}}>
+              <Text style={{fontSize:12,
+                color:sid===st.sid?C.acc:C.s2,
+                fontWeight:sid===st.sid?'700':'500'}}>{st.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+      <ScrollView showsVerticalScrollIndicator={false}>
+        <View style={{padding:r.pad}}>
+          <Text style={{fontSize:18, fontWeight:'800', color:C.navy, marginBottom:4}}>
+            {stu?.name || '자녀'} 성적
+          </Text>
+          <Text style={{fontSize:12, color:C.s3, marginBottom:14}}>
+            {stu?.cls} · {stu?.grade}
+          </Text>
+
+          {!!gradeError && (
+            <View style={{backgroundColor:C.err2, borderRadius:8, padding:10, marginBottom:14}}>
+              <Text style={{fontSize:13, color:C.err}}>{gradeError}</Text>
+              {__DEV__ ? (
+                <Text style={{fontSize:11, color:C.s2, marginTop:6}}>{BASE_URL}</Text>
+              ) : null}
+            </View>
+          )}
+
+          {kindTabs.length > 1 && (
+            <View style={{flexDirection:'row', gap:8, marginBottom:14}}>
+              {kindTabs.map(tab => {
+                const on = kindTab === tab.key
+                return (
+                  <TouchableOpacity key={tab.key} onPress={() => setKindTab(tab.key)}
+                    activeOpacity={0.8}
+                    style={{
+                      flex:1, paddingVertical:10, borderRadius:12, alignItems:'center',
+                      backgroundColor: on ? C.acc : C.bg1,
+                      borderWidth:1, borderColor: on ? C.acc : C.bd,
+                    }}>
+                    <Text style={{fontSize:12, fontWeight: on ? '800' : '600', color: on ? '#fff' : C.s2}}>
+                      {tab.label}
+                    </Text>
+                  </TouchableOpacity>
+                )
+              })}
+            </View>
+          )}
+
+          <View style={{flexDirection:'row', gap:8, marginBottom:14}}>
+            <Card style={{flex:1, padding:14, alignItems:'center'}}>
+              <Text style={{fontSize:22, fontWeight:'800', color:C.acc}}>{stats.average ?? '—'}</Text>
+              <Text style={{fontSize:11, color:C.s3, marginTop:2}}>평균 · {stats.examCount || 0}회</Text>
+            </Card>
+            <Card style={{flex:1, padding:14, alignItems:'center'}}>
+              <Text style={{fontSize:16, fontWeight:'800',
+                color: dlt>0 ? C.ok : dlt<0 ? C.err : C.navy}}>
+                {dlt == null ? '—' : dlt>0 ? `▲ ${dlt}` : dlt<0 ? `▼ ${Math.abs(dlt)}` : '변동 없음'}
+              </Text>
+              <Text style={{fontSize:11, color:C.s3, marginTop:2}}>직전 시험 대비</Text>
+            </Card>
+          </View>
+
+          <SectionTitle>점수 추이</SectionTitle>
+          <Card style={{padding:14, marginBottom:16}}>
+            {chrono.length === 0 ? (
+              <Text style={{fontSize:13, color:C.s3, textAlign:'center', paddingVertical:12}}>{emptyTrend}</Text>
+            ) : (
+              <View style={{flexDirection:'row', alignItems:'flex-end', height:140, gap:8}}>
+                {chrono.map(it => {
+                  const h = it.score == null ? 6 : Math.max(8, Math.round((it.score / maxBar) * 100))
+                  return (
+                    <View key={it.examId} style={{flex:1, alignItems:'center', justifyContent:'flex-end'}}>
+                      <Text style={{fontSize:10, fontWeight:'700', color:C.navy, marginBottom:4}}>
+                        {it.score == null ? '—' : it.score}
+                      </Text>
+                      <View style={{
+                        width:'70%', height:h, borderRadius:5,
+                        backgroundColor: it.delta>0 ? C.ok : it.delta<0 ? C.err : C.acc,
+                        opacity: it.score == null ? 0.35 : 1,
+                      }}/>
+                      <Text style={{fontSize:9, color:C.s3, marginTop:6}} numberOfLines={1}>
+                        {(it.date||'').slice(5)}
+                      </Text>
+                    </View>
+                  )
+                })}
+              </View>
+            )}
+          </Card>
+
+          <SectionTitle>시험 결과</SectionTitle>
+          {items.length === 0 && (
+            <Text style={{fontSize:13, color:C.s3, paddingBottom:20}}>{emptyList}</Text>
+          )}
+          {items.map(it => (
+            <Card key={it.examId} style={{padding:14, marginBottom:8}}>
+              <View style={{flexDirection:'row', justifyContent:'space-between', alignItems:'flex-start'}}>
+                <View style={{flex:1, paddingRight:10}}>
+                  <Text style={{fontSize:14, fontWeight:'700', color:C.navy}}>{it.title}</Text>
+                  <View style={{flexDirection:'row', alignItems:'center', marginTop:4, gap:6}}>
+                    {!!it.kindLabel && (
+                      <View style={{
+                        backgroundColor: it.kind === 'ALL' ? C.acc + '22' : C.bg2,
+                        paddingHorizontal:7, paddingVertical:2, borderRadius:8,
+                      }}>
+                        <Text style={{fontSize:10, fontWeight:'700', color: it.kind === 'ALL' ? C.acc : C.navy}}>
+                          {it.kindLabel}
+                        </Text>
+                      </View>
+                    )}
+                    <Text style={{fontSize:11, color:C.s3}}>
+                      {it.date}{it.subject ? ` · ${it.subject}` : ''}
+                    </Text>
+                  </View>
+                  {it.classAvg != null && (
+                    <Text style={{fontSize:11, color:C.s2, marginTop:4}}>
+                      반 평균 {it.classAvg}점
+                      {it.vsClassAvg != null
+                        ? (it.vsClassAvg > 0 ? ` · +${it.vsClassAvg}` : it.vsClassAvg < 0 ? ` · ${it.vsClassAvg}` : ' · 평균과 같음')
+                        : (it.score != null ? ` · ${it.score >= it.classAvg ? '평균 이상' : '평균 이하'}` : '')}
+                    </Text>
+                  )}
+                  {!!it.comment && (
+                    <Text style={{fontSize:12, color:C.slate, marginTop:6}}>{it.comment}</Text>
+                  )}
+                </View>
+                <View style={{alignItems:'flex-end'}}>
+                  <Text style={{fontSize:20, fontWeight:'800', color:C.navy}}>
+                    {it.score == null ? '미응시' : it.score}
+                    {it.score != null && (
+                      <Text style={{fontSize:11, color:C.s3, fontWeight:'600'}}>/{it.maxScore}</Text>
+                    )}
+                  </Text>
+                  {it.delta != null && (
+                    <Text style={{fontSize:11, fontWeight:'700', marginTop:2,
+                      color: it.delta>0 ? C.ok : it.delta<0 ? C.err : C.s2}}>
+                      {it.delta>0 ? `▲ ${it.delta}` : it.delta<0 ? `▼ ${Math.abs(it.delta)}` : '변동 없음'}
+                    </Text>
+                  )}
+                </View>
+              </View>
+              {sectionLine(it.sectionScores) ? (
+                <Text style={{fontSize:11, color:C.s2, marginTop:8, lineHeight:18}}>
+                  {sectionLine(it.sectionScores)}
+                </Text>
+              ) : null}
+            </Card>
+          ))}
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -1506,15 +2280,23 @@ const Stack = createNativeStackNavigator()
 
 const TABS = [
   {name:'Home',    label:'홈',        icon:'🏠', Screen:HomeScreen},
-  {name:'Notice',  label:'공지',      ion:'megaphone-outline', Screen:NoticeScreen},
-  {name:'Payment', label:'수납',      icon:'💳', Screen:PaymentScreen},
-  {name:'Attend',  label:'출석·숙제', icon:'✅', Screen:AttendScreen},
+  {name:'Notice',  label:'공지',      ion:'megaphone-outline', Screen:NoticeScreen, menuKey:'notice'},
+  {name:'ClassNotice', label:'알림장', ion:'journal-outline', Screen:ClassNoticeScreen, menuKey:'classNotice'},
+  {name:'Attend',  label:'출석', ion:'checkmark-done-outline', Screen:AttendScreen, menuKey:'attend'},
+  {name:'Homework',label:'숙제', ion:'create-outline', Screen:HomeworkScreen, menuKey:'homework'},
+  {name:'Grades',  label:'성적',      ion:'stats-chart-outline', Screen:GradesScreen, menuKeys:['examsRegular','examsDaily']},
   {name:'MyPage',  label:'마이페이지', icon:'👤', Screen:MyPageScreen},
 ]
 
 function MainTabs() {
   const insets = useSafeAreaInsets()
   const { width } = useWindowDimensions()
+  const academy = useStore(s => s.academy)
+  const visibleTabs = TABS.filter(t => {
+    if (t.menuKeys) return t.menuKeys.some(k => parentMenuVisible(academy, k))
+    if (t.menuKey) return parentMenuVisible(academy, t.menuKey)
+    return true
+  })
   /** 아이콘·라벨이 들어가는 본문 높이(추정) — 그 아래로 insets.bottom 만큼 패딩 */
   const tabContentH = Platform.OS === 'ios'
     ? Math.min(56, Math.max(48, 44 + width * 0.03))
@@ -1532,12 +2314,17 @@ function MainTabs() {
           height: tabBarH,
           paddingBottom: insets.bottom,
           paddingTop: 6,
-          backgroundColor: '#fff',
-          borderTopWidth: 1,
+          backgroundColor: C.bg1,
+          borderTopWidth: 0,
           borderTopColor: C.bd,
+          shadowColor:'#0F172A',
+          shadowOffset:{width:0,height:-2},
+          shadowOpacity:0.07,
+          shadowRadius:8,
+          elevation:10,
         },
       }}>
-      {TABS.map(t => (
+      {visibleTabs.map(t => (
         <Tab.Screen key={t.name} name={t.name} component={t.Screen}
           options={{
             tabBarIcon: ({focused}) => (
@@ -1619,9 +2406,39 @@ class RootErrorBoundary extends React.Component {
 }
 
 export default function App() {
+  useEffect(() => {
+    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const data = response?.notification?.request?.content?.data || {}
+      if (data.type === 'class_notice' && data.classNoticeId) {
+        if (!parentMenuVisible(useStore.getState().academy, 'classNotice')) return
+        const classNoticeId = String(data.classNoticeId)
+        const academyId = data.academyId ? String(data.academyId) : undefined
+        const params = { classNoticeId, academyId }
+        _pendingNoticeNavigation = { screen: 'ClassNotice', params }
+        if (navigationRef.isReady()) {
+          navigationRef.navigate('Main', { screen: 'ClassNotice', params })
+        }
+        return
+      }
+      if (data.type === 'notice' && data.noticeId) {
+        if (!parentMenuVisible(useStore.getState().academy, 'notice')) return
+        const noticeId = String(data.noticeId)
+        const academyId = data.academyId ? String(data.academyId) : undefined
+        const params = { noticeId, academyId }
+        _pendingNoticeNavigation = { screen: 'Notice', params }
+        if (navigationRef.isReady()) {
+          navigationRef.navigate('Main', { screen: 'Notice', params })
+        }
+      }
+    })
+    return () => {
+      sub.remove()
+    }
+  }, [])
+
   return (
     <SafeAreaProvider>
-      <NavigationContainer>
+      <NavigationContainer ref={navigationRef}>
         <RootErrorBoundary>
           <RootNav/>
         </RootErrorBoundary>

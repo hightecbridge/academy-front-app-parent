@@ -114,12 +114,12 @@ export default function DiagnosticsScreen({ route }) {
   }, [])
 
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: '#fff' }}>
-      <View style={{ padding: 16, borderBottomWidth: 1, borderBottomColor: '#eee' }}>
-        <Text style={{ fontSize: 18, fontWeight: '800', color: '#1E1B4B', marginBottom: 6 }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: '#F8FAFC' }}>
+      <View style={{ padding: 16, borderBottomWidth: 1, borderBottomColor: '#E2E8F0', backgroundColor: '#FFFFFF' }}>
+        <Text style={{ fontSize: 18, fontWeight: '800', color: '#111827', marginBottom: 6 }}>
           진단(네트워크) 화면
         </Text>
-        <Text style={{ fontSize: 12, color: '#6B6990', marginBottom: 12 }}>
+        <Text style={{ fontSize: 12, color: '#64748B', marginBottom: 12 }}>
           아래 값이 `연결 실패/timeout/401/403`인지 확인해 원인을 좁힙니다.
         </Text>
 
@@ -127,7 +127,7 @@ export default function DiagnosticsScreen({ route }) {
           onPress={run}
           disabled={running}
           style={{
-            backgroundColor: '#6C63FF',
+            backgroundColor: '#5B6CFF',
             borderRadius: 12,
             paddingVertical: 10,
             paddingHorizontal: 14,
@@ -143,22 +143,22 @@ export default function DiagnosticsScreen({ route }) {
 
       <ScrollView contentContainerStyle={{ padding: 16 }}>
         {error ? (
-          <View style={{ marginBottom: 12 }}>
-            <Text style={{ color: '#F04438', fontWeight: '800', marginBottom: 6 }}>오류</Text>
-            <Text selectable style={{ fontFamily: 'monospace' }}>
+          <View style={{ marginBottom: 12, backgroundColor: '#FFFFFF', borderRadius: 14, padding: 12 }}>
+            <Text style={{ color: '#E14942', fontWeight: '800', marginBottom: 6 }}>오류</Text>
+            <Text selectable style={{ fontFamily: 'monospace', color: '#111827' }}>
               {String(error)}
             </Text>
           </View>
         ) : null}
 
-        {running && !results ? <ActivityIndicator size="large" color="#6C63FF" /> : null}
+        {running && !results ? <ActivityIndicator size="large" color="#5B6CFF" /> : null}
 
         {results ? (
-          <View>
-            <Text style={{ fontSize: 12, color: '#6B6990', marginBottom: 8 }}>
+          <View style={{ backgroundColor: '#FFFFFF', borderRadius: 14, padding: 12 }}>
+            <Text style={{ fontSize: 12, color: '#64748B', marginBottom: 8 }}>
               결과
             </Text>
-            <Text selectable style={{ fontFamily: 'monospace', fontSize: 12, color: '#111' }}>
+            <Text selectable style={{ fontFamily: 'monospace', fontSize: 12, color: '#111827' }}>
               {safeStringify(results)}
             </Text>
           </View>
